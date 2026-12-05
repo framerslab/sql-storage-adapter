@@ -17,6 +17,12 @@ on:
       CODECOV_TOKEN:
         required: false
 
+# A newer push to a pull request cancels its older run. A push to master, and a release's call, never
+# cancels: each runs to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Electron is a dev dependency for its types; no job launches it. Its install
 # script downloads the binary from GitHub's release servers, which answered the
 # runners with 504s on 8 November and failed the daily release, so it is skipped.
@@ -49,8 +55,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          # The commit before the push, which the changed-tests run compares with.
-          fetch-depth: 0
+          # The commit before the push, which the changed-tests run compares with. A push to
+          # master is one merged pull request, so the last 20 commits hold it; when they do not,
+          # the step below runs every test.
+          fetch-depth: 20
       - uses: actions/setup-node@v5
         with:
           node-version: '22'
