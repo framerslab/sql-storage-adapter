@@ -18,9 +18,11 @@ on:
         required: false
 
 # A newer push to a pull request cancels its older run. A push to master, and a release's call, never
-# cancels: each runs to the end.
+# cancels: each gets its own group (the run id), so it runs to the end and is never replaced while it
+# waits. A shared group keeps one pending run, so a third master push would cancel the second, and the
+# quick job's changed-tests range for that second push would never run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Electron is a dev dependency for its types; no job launches it. Its install
