@@ -2,6 +2,7 @@ package migrations_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -340,6 +341,35 @@ func runAdapterMigrationSuite(t *testing.T, openAdapter func(t *testing.T) stora
 		})
 		if err != nil || !reflect.DeepEqual(zeroRep.Applied, []string{"001_zero.sql"}) {
 			t.Fatalf("Run with LockKey=Int64(0): rep=%#v err=%v", zeroRep, err)
+		}
+
+		// EnsureColumnExists inside a REPEATABLE READ Postgres Tx encountering a
+		// concurrent 42701 duplicate_column must roll back only its savepoint and
+		// leave the caller's surrounding transaction healthy (no 25P02).
+		if err := db.Transaction(ctx, &storage.TxOptions{Isolation: sql.LevelRepeatableRead}, func(tx storage.Tx) error {
+			var one int
+			if err := tx.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+				return err
+			}
+			// Add column on another connection after tx's REPEATABLE READ snapshot.
+			if _, err := db.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN race_in_tx_col TEXT NOT NULL DEFAULT ''", notes)); err != nil {
+				return err
+			}
+			added, err := migrations.EnsureColumnExists(ctx, tx, notes, "race_in_tx_col", "TEXT NOT NULL DEFAULT ''")
+			if err != nil {
+				return fmt.Errorf("EnsureColumnExists on 42701 race in tx: %w", err)
+			}
+			if added {
+				return fmt.Errorf("expected added=false when column was added concurrently")
+			}
+			// Subsequent query in the same tx must succeed (not 25P02 aborted).
+			var cnt int
+			if err := tx.QueryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s", notes)).Scan(&cnt); err != nil {
+				return fmt.Errorf("tx aborted after 42701 race: %w", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Postgres tx EnsureColumnExists 42701 savepoint guard: %v", err)
 		}
 	}
 

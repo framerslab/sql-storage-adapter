@@ -209,6 +209,39 @@ func TestPostgresReadOnlySavepointBatchAndAdvisoryLock(t *testing.T) {
 		t.Fatalf("Transaction with savepoint: %v", err)
 	}
 
+	// If Savepoint's context cancels right before RELEASE SAVEPOINT, Savepoint
+	// must roll back its writes and leave the outer tx healthy.
+	if err := adapter.Transaction(ctx, nil, func(tx storage.Tx) error {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("INSERT INTO %s (id, val) VALUES (10, 'outer')", table)); err != nil {
+			return err
+		}
+		spCtx, cancelSp := context.WithCancel(ctx)
+		defer cancelSp()
+		spErr := tx.Savepoint(spCtx, "sp_cancel", func(spTx storage.Tx) error {
+			if _, err := spTx.Exec(spCtx, fmt.Sprintf("INSERT INTO %s (id, val) VALUES (11, 'inner')", table)); err != nil {
+				return err
+			}
+			cancelSp()
+			return nil
+		})
+		if spErr == nil {
+			t.Fatal("expected Savepoint to fail when spCtx canceled before RELEASE SAVEPOINT")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("outer Transaction after canceled Savepoint: %v", err)
+	}
+	var outerCnt, innerCnt int
+	if err := adapter.QueryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE id = 10", table)).Scan(&outerCnt); err != nil || outerCnt != 1 {
+		t.Fatalf("outer row count = %d err=%v, want 1", outerCnt, err)
+	}
+	if err := adapter.QueryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE id = 11", table)).Scan(&innerCnt); err != nil || innerCnt != 0 {
+		t.Fatalf("inner row should have been rolled back on RELEASE failure: count=%d err=%v", innerCnt, err)
+	}
+	if _, err := adapter.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE id = 10", table)); err != nil {
+		t.Fatalf("cleanup row 10: %v", err)
+	}
+
 	// Batch isolates a failing unique violation via savepoint while committing valid ops.
 	bRes, err := adapter.Batch(ctx, []storage.BatchOp{
 		{Query: fmt.Sprintf("INSERT INTO %s (id, val) VALUES (?, ?)", table), Args: []any{1, "dup"}},

@@ -891,7 +891,6 @@ func (t *pgTx) Savepoint(ctx context.Context, name string, fn func(tx storage.Tx
 		return retErr
 	}
 	if _, err := t.tx.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
-		released = true
 		return fmt.Errorf("postgres: release savepoint %s: %w", name, err)
 	}
 	released = true

@@ -905,7 +905,6 @@ func (t *sqliteTx) Savepoint(ctx context.Context, name string, fn func(tx storag
 		return retErr
 	}
 	if _, err := t.conn.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
-		released = true
 		return fmt.Errorf("sqlite: release savepoint %s: %w", name, err)
 	}
 	released = true

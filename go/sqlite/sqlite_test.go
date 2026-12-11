@@ -251,6 +251,36 @@ func TestNestedSavepointsAndPanicRollback(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("panicked transaction was not rolled back")
 	}
+
+	// If Savepoint's context cancels right before RELEASE SAVEPOINT, Savepoint
+	// must roll back its writes so the outer transaction commits only outer work.
+	if err := adapter.Transaction(ctx, nil, func(tx storage.Tx) error {
+		if _, err := tx.Exec(ctx, "INSERT INTO items (id, val) VALUES (10, 'outer')"); err != nil {
+			return err
+		}
+		spCtx, cancelSp := context.WithCancel(ctx)
+		defer cancelSp()
+		spErr := tx.Savepoint(spCtx, "sp_cancel", func(spTx storage.Tx) error {
+			if _, err := spTx.Exec(spCtx, "INSERT INTO items (id, val) VALUES (11, 'inner')"); err != nil {
+				return err
+			}
+			cancelSp()
+			return nil
+		})
+		if spErr == nil {
+			t.Fatal("expected Savepoint to fail when spCtx canceled before RELEASE SAVEPOINT")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("outer Transaction after canceled Savepoint: %v", err)
+	}
+	var outerCnt, innerCnt int
+	if err := adapter.QueryRow(ctx, "SELECT COUNT(*) FROM items WHERE id = 10").Scan(&outerCnt); err != nil || outerCnt != 1 {
+		t.Fatalf("outer row count = %d err=%v, want 1", outerCnt, err)
+	}
+	if err := adapter.QueryRow(ctx, "SELECT COUNT(*) FROM items WHERE id = 11").Scan(&innerCnt); err != nil || innerCnt != 0 {
+		t.Fatalf("inner row should have been rolled back on RELEASE failure: count=%d err=%v", innerCnt, err)
+	}
 }
 
 func TestBatchAtomicityAndPerOpIsolation(t *testing.T) {

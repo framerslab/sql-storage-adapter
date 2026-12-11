@@ -768,11 +768,23 @@ func EnsureColumnExists(ctx context.Context, exec storage.Executor, table, colum
 		if schema != "" {
 			tableRef = schema + "." + name
 		}
-		if _, err := exec.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableRef, column, definition)); err != nil {
-			if isDuplicateColumnError(err, storage.DialectPostgres) {
+		alterSQL := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableRef, column, definition)
+		var alterErr error
+		if tx, ok := exec.(storage.Tx); ok {
+			// Isolate ALTER TABLE inside a savepoint so a concurrent 42701
+			// (duplicate_column) never leaves the caller's Postgres tx aborted (25P02).
+			alterErr = tx.Savepoint(ctx, "storage_adapter_ensure_col", func(sp storage.Tx) error {
+				_, err := sp.Exec(ctx, alterSQL)
+				return err
+			})
+		} else {
+			_, alterErr = exec.Exec(ctx, alterSQL)
+		}
+		if alterErr != nil {
+			if isDuplicateColumnError(alterErr, storage.DialectPostgres) {
 				return false, nil
 			}
-			return false, err
+			return false, alterErr
 		}
 		return true, nil
 	}
