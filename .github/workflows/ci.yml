@@ -396,3 +396,37 @@ jobs:
 
       - name: Run the browser specs
         run: npx vitest run --config vitest.browser.config.ts
+
+  go:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: adapter
+          POSTGRES_PASSWORD: adapter
+          POSTGRES_DB: adapter_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U adapter -d adapter_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      POSTGRES_TEST_URL: postgresql://adapter:adapter@localhost:5432/adapter_test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache-dependency-path: go/go.sum
+      - name: Vet Go module
+        working-directory: go
+        run: go vet ./...
+      - name: Test Go module
+        working-directory: go
+        run: go test -v -race -count=1 ./...
