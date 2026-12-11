@@ -51,12 +51,13 @@ type Options struct {
 
 // Adapter is a SQLite-backed implementation of storage.Adapter.
 type Adapter struct {
-	db       *sql.DB
-	path     string
-	inMemory bool
-	readOnly bool
-	retry    storage.WriteTxRetryConfig
-	caps     map[storage.Capability]bool
+	db           *sql.DB
+	path         string
+	inMemory     bool
+	privateInMem bool
+	readOnly     bool
+	retry        storage.WriteTxRetryConfig
+	caps         map[storage.Capability]bool
 }
 
 var (
@@ -112,14 +113,22 @@ func (e *savepointCleanupError) Unwrap() []error {
 
 // discardSQLConn poisons a *sql.Conn with driver.ErrBadConn so database/sql
 // drops the physical connection instead of returning a dirty connection to the
-// pool.
-func discardSQLConn(conn *sql.Conn) {
-	if conn == nil {
+// pool. Private in-memory databases cannot be discarded without losing the
+// entire database, so discardSQLConn is a no-op when privateInMem is true.
+func discardSQLConn(conn *sql.Conn, privateInMem bool) {
+	if conn == nil || privateInMem {
 		return
 	}
 	_ = conn.Raw(func(any) error {
 		return driver.ErrBadConn
 	})
+}
+
+func isNoActiveTransactionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no transaction is active")
 }
 
 func uriHasQueryParam(uri, key, value string) bool {
@@ -199,8 +208,10 @@ func Open(ctx context.Context, opts Options) (*Adapter, error) {
 		synchronous = "NORMAL"
 	}
 
+	privateInMem := inMem && !uriHasQueryParam(resolvedPath, "cache", "shared")
+
 	maxOpen := opts.MaxOpenConns
-	if maxOpen <= 0 || (inMem && !uriHasQueryParam(resolvedPath, "cache", "shared")) {
+	if maxOpen <= 0 || privateInMem {
 		maxOpen = 1
 	}
 
@@ -256,12 +267,13 @@ func Open(ctx context.Context, opts Options) (*Adapter, error) {
 	}
 
 	return &Adapter{
-		db:       db,
-		path:     resolvedPath,
-		inMemory: inMem,
-		readOnly: opts.ReadOnly,
-		retry:    retryCfg,
-		caps:     caps,
+		db:           db,
+		path:         resolvedPath,
+		inMemory:     inMem,
+		privateInMem: privateInMem,
+		readOnly:     opts.ReadOnly,
+		retry:        retryCfg,
+		caps:         caps,
 	}, nil
 }
 
@@ -568,7 +580,7 @@ func (a *Adapter) Transaction(ctx context.Context, opts *storage.TxOptions, fn f
 			return err
 		}
 		defer func() { _ = conn.Close() }()
-		return runReadOnlyTxOnConn(ctx, conn, a.readOnly, fn)
+		return runReadOnlyTxOnConn(ctx, conn, a.readOnly, a.privateInMem, fn)
 	}
 	return a.WithWriteTxConfig(ctx, a.retry, fn)
 }
@@ -594,7 +606,7 @@ func (a *Adapter) WithWriteTxConfig(ctx context.Context, cfg storage.WriteTxRetr
 			return err
 		}
 		defer func() { _ = conn.Close() }()
-		return runWriteTxOnce(ctx, conn, fn)
+		return runWriteTxOnce(ctx, conn, a.privateInMem, fn)
 	})
 }
 
@@ -612,13 +624,14 @@ func (a *Adapter) WithConnection(ctx context.Context, fn func(conn storage.Conn)
 	}
 	defer func() { _ = conn.Close() }()
 	return fn(&sqliteConn{
-		conn:     conn,
-		readOnly: a.readOnly,
-		retry:    a.retry,
+		conn:         conn,
+		readOnly:     a.readOnly,
+		privateInMem: a.privateInMem,
+		retry:        a.retry,
 	})
 }
 
-func runWriteTxOnce(ctx context.Context, conn *sql.Conn, fn func(tx storage.Tx) error) error {
+func runWriteTxOnce(ctx context.Context, conn *sql.Conn, privateInMem bool, fn func(tx storage.Tx) error) error {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("sqlite: begin immediate: %w", err)
 	}
@@ -628,8 +641,8 @@ func runWriteTxOnce(ctx context.Context, conn *sql.Conn, fn func(tx storage.Tx) 
 			rbCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 			_, rbErr := conn.ExecContext(rbCtx, "ROLLBACK")
 			cancel()
-			if rbErr != nil {
-				discardSQLConn(conn)
+			if rbErr != nil && !isNoActiveTransactionErr(rbErr) {
+				discardSQLConn(conn, privateInMem)
 			}
 		}
 	}()
@@ -644,7 +657,7 @@ func runWriteTxOnce(ctx context.Context, conn *sql.Conn, fn func(tx storage.Tx) 
 	return nil
 }
 
-func runReadOnlyTxOnConn(ctx context.Context, conn *sql.Conn, adapterReadOnly bool, fn func(tx storage.Tx) error) error {
+func runReadOnlyTxOnConn(ctx context.Context, conn *sql.Conn, adapterReadOnly, privateInMem bool, fn func(tx storage.Tx) error) error {
 	if !adapterReadOnly {
 		var prevQueryOnly int
 		if err := conn.QueryRowContext(ctx, "PRAGMA query_only").Scan(&prevQueryOnly); err != nil {
@@ -659,7 +672,7 @@ func runReadOnlyTxOnConn(ctx context.Context, conn *sql.Conn, adapterReadOnly bo
 				_, resetErr := conn.ExecContext(resetCtx, "PRAGMA query_only = OFF")
 				cancel()
 				if resetErr != nil {
-					discardSQLConn(conn)
+					discardSQLConn(conn, privateInMem)
 				}
 			}()
 		}
@@ -674,8 +687,8 @@ func runReadOnlyTxOnConn(ctx context.Context, conn *sql.Conn, adapterReadOnly bo
 		rbCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		_, rbErr := conn.ExecContext(rbCtx, "ROLLBACK")
 		cancel()
-		if rbErr != nil {
-			discardSQLConn(conn)
+		if rbErr != nil && !isNoActiveTransactionErr(rbErr) {
+			discardSQLConn(conn, privateInMem)
 		}
 	}()
 
@@ -683,9 +696,10 @@ func runReadOnlyTxOnConn(ctx context.Context, conn *sql.Conn, adapterReadOnly bo
 }
 
 type sqliteConn struct {
-	conn     *sql.Conn
-	readOnly bool
-	retry    storage.WriteTxRetryConfig
+	conn         *sql.Conn
+	readOnly     bool
+	privateInMem bool
+	retry        storage.WriteTxRetryConfig
 }
 
 func (c *sqliteConn) Dialect() storage.Dialect { return storage.DialectSQLite }
@@ -795,10 +809,10 @@ func (c *sqliteConn) Transaction(ctx context.Context, opts *storage.TxOptions, f
 		ctx = context.Background()
 	}
 	if opts != nil && opts.ReadOnly {
-		return runReadOnlyTxOnConn(ctx, c.conn, c.readOnly, fn)
+		return runReadOnlyTxOnConn(ctx, c.conn, c.readOnly, c.privateInMem, fn)
 	}
 	return storage.WithRetry(ctx, c.retry, storage.IsBusyOrLocked, func() error {
-		return runWriteTxOnce(ctx, c.conn, fn)
+		return runWriteTxOnce(ctx, c.conn, c.privateInMem, fn)
 	})
 }
 
