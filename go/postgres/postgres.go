@@ -8,6 +8,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 
 	storage "github.com/framerslab/sql-storage-adapter/go"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -25,7 +27,7 @@ type Options struct {
 	// ConnectionString is a PostgreSQL DSN or URI (e.g. postgresql://user:pass@host:5432/db).
 	ConnectionString string
 	// Segment isolates tables in a dedicated PostgreSQL schema, creating it if
-	// missing and setting search_path to "<segment>, public" on every connection.
+	// missing and setting search_path to "<segment>", public on every connection.
 	// Cannot be combined with ExistingDB.
 	Segment string
 	// MaxConns sets pgxpool maximum connections when positive.
@@ -37,7 +39,7 @@ type Options struct {
 	// MaxConnIdleTime sets pgxpool maximum idle time when positive.
 	MaxConnIdleTime time.Duration
 	// ExistingDB wraps a caller-owned *sql.DB instead of creating a new pool.
-	// Close() does not close ExistingDB.
+	// Close() marks the adapter closed without closing ExistingDB.
 	ExistingDB *sql.DB
 	// Retry configures optional retry on PostgreSQL serialization/deadlock
 	// conflicts (SQLSTATE 40001 / 40P01) in WithWriteTx. When zero-valued,
@@ -46,8 +48,8 @@ type Options struct {
 }
 
 type activeListener struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel   context.CancelFunc
+	connDone chan struct{}
 }
 
 // Adapter is a PostgreSQL-backed implementation of storage.Adapter.
@@ -76,10 +78,32 @@ var (
 	_ storage.Tx      = (*pgTx)(nil)
 )
 
+var errClosed = errors.New("postgres: adapter is closed")
+
 const (
-	batchSavepointName = "storage_adapter_batch"
-	cleanupTimeout     = 5 * time.Second
+	batchSavepointName     = "storage_adapter_batch"
+	cleanupTimeout         = 5 * time.Second
+	listenInitialBackoff   = time.Second
+	listenMaxBackoff       = 30 * time.Second
+	listenPayloadQueueSize = 16
 )
+
+type errValuer struct{ err error }
+
+func (e errValuer) Value() (driver.Value, error) { return nil, e.err }
+
+type savepointCleanupError struct {
+	opErr      error
+	cleanupErr error
+}
+
+func (e *savepointCleanupError) Error() string {
+	return fmt.Sprintf("postgres: savepoint cleanup failed after %v: %v", e.opErr, e.cleanupErr)
+}
+
+func (e *savepointCleanupError) Unwrap() []error {
+	return []error{e.opErr, e.cleanupErr}
+}
 
 func hasRetryConfig(cfg storage.WriteTxRetryConfig) bool {
 	return cfg.InitialBackoff > 0 || cfg.MaxBackoff > 0 || cfg.MaxElapsed > 0
@@ -152,7 +176,9 @@ func Open(ctx context.Context, opts Options) (*Adapter, error) {
 		if cfg.ConnConfig.RuntimeParams == nil {
 			cfg.ConnConfig.RuntimeParams = make(map[string]string)
 		}
-		cfg.ConnConfig.RuntimeParams["search_path"] = opts.Segment + ", public"
+		// Quote the segment identifier so reserved SQL keywords (e.g. "select")
+		// accepted by ValidateSegment work in search_path and CREATE SCHEMA.
+		cfg.ConnConfig.RuntimeParams["search_path"] = `"` + opts.Segment + `", public`
 	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -166,18 +192,9 @@ func Open(ctx context.Context, opts Options) (*Adapter, error) {
 	}
 
 	if opts.Segment != "" {
-		if _, err := pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+opts.Segment); err != nil {
+		if err := ensureSegmentSchema(ctx, pool, opts.Segment); err != nil {
 			pool.Close()
-			return nil, fmt.Errorf("postgres: create segment schema %q: %w", opts.Segment, err)
-		}
-		var currentSchema string
-		if err := pool.QueryRow(ctx, "SELECT COALESCE(current_schema(), '')").Scan(&currentSchema); err != nil {
-			pool.Close()
-			return nil, fmt.Errorf("postgres: verify segment search_path: %w", err)
-		}
-		if currentSchema != opts.Segment {
-			pool.Close()
-			return nil, fmt.Errorf("postgres: expected current_schema %q, got %q", opts.Segment, currentSchema)
+			return nil, err
 		}
 	}
 
@@ -197,6 +214,33 @@ func Open(ctx context.Context, opts Options) (*Adapter, error) {
 	}, nil
 }
 
+// ensureSegmentSchema creates segment when missing without requiring database
+// CREATE privileges when the schema already exists, tolerates concurrent first
+// startup races (SQLSTATE 23505 / 42P06), and verifies current_schema().
+func ensureSegmentSchema(ctx context.Context, pool *pgxpool.Pool, segment string) error {
+	var found int
+	err := pool.QueryRow(ctx, "SELECT 1 FROM pg_namespace WHERE nspname = $1", segment).Scan(&found)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, createErr := pool.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS "`+segment+`"`); createErr != nil {
+			var pgErr *pgconn.PgError
+			if !storage.IsUniqueViolation(createErr) && !(errors.As(createErr, &pgErr) && pgErr.Code == "42P06") {
+				return fmt.Errorf("postgres: create segment schema %q: %w", segment, createErr)
+			}
+		}
+	} else if err != nil {
+		return fmt.Errorf("postgres: check segment schema %q: %w", segment, err)
+	}
+
+	var currentSchema string
+	if err := pool.QueryRow(ctx, "SELECT COALESCE(current_schema(), '')").Scan(&currentSchema); err != nil {
+		return fmt.Errorf("postgres: verify segment search_path: %w", err)
+	}
+	if currentSchema != segment {
+		return fmt.Errorf("postgres: expected current_schema %q, got %q", segment, currentSchema)
+	}
+	return nil
+}
+
 func buildCapabilities(hasConnConfig bool) map[storage.Capability]bool {
 	return map[storage.Capability]bool{
 		storage.CapTransactions:  true,
@@ -209,6 +253,16 @@ func buildCapabilities(hasConnConfig bool) map[storage.Capability]bool {
 		storage.CapAdvisoryLocks: true,
 		storage.CapListenNotify:  hasConnConfig,
 	}
+}
+
+func (a *Adapter) isClosed() bool {
+	if a == nil || a.db == nil {
+		return true
+	}
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	return closed
 }
 
 // Dialect returns storage.DialectPostgres.
@@ -242,8 +296,8 @@ func (a *Adapter) Pool() *pgxpool.Pool { return a.pool }
 
 // Ping verifies database connectivity.
 func (a *Adapter) Ping(ctx context.Context) error {
-	if a == nil || a.db == nil {
-		return errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -270,7 +324,7 @@ func (a *Adapter) Close() error {
 			l.cancel()
 		}
 		for _, l := range active {
-			<-l.done
+			<-l.connDone
 		}
 
 		if a.ownsDB && a.db != nil {
@@ -285,8 +339,8 @@ func (a *Adapter) Close() error {
 
 // Exec executes a SQL statement, translating ? placeholders to $n.
 func (a *Adapter) Exec(ctx context.Context, query string, args ...any) (storage.Result, error) {
-	if a == nil || a.db == nil {
-		return storage.Result{}, errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return storage.Result{}, errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -302,8 +356,8 @@ func (a *Adapter) Exec(ctx context.Context, query string, args ...any) (storage.
 // ExecScript splits script using PostgreSQL lexical rules and executes each
 // statement in order.
 func (a *Adapter) ExecScript(ctx context.Context, script string) error {
-	if a == nil || a.db == nil {
-		return errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -318,8 +372,8 @@ func (a *Adapter) ExecScript(ctx context.Context, script string) error {
 
 // Query executes a query returning rows, translating ? placeholders to $n.
 func (a *Adapter) Query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if a == nil || a.db == nil {
-		return nil, errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return nil, errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -333,6 +387,9 @@ func (a *Adapter) QueryRow(ctx context.Context, query string, args ...any) *sql.
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if a.isClosed() {
+		return a.db.QueryRowContext(ctx, "SELECT $1", errValuer{err: errClosed})
+	}
 	q := storage.ToPostgresSQL(query, len(args))
 	return a.db.QueryRowContext(ctx, q, args...)
 }
@@ -341,9 +398,8 @@ func (a *Adapter) QueryRow(ctx context.Context, query string, args ...any) *sql.
 // operation with a savepoint so individual statement failures do not abort the
 // transaction.
 func (a *Adapter) Batch(ctx context.Context, ops []storage.BatchOp) (storage.BatchResult, error) {
-	if a == nil || a.db == nil {
-		err := errors.New("postgres: adapter is closed")
-		return failedBatch(len(ops), err), err
+	if a.isClosed() {
+		return failedBatch(len(ops), errClosed), errClosed
 	}
 	if len(ops) == 0 {
 		return storage.BatchResult{}, nil
@@ -363,8 +419,8 @@ func (a *Adapter) Batch(ctx context.Context, ops []storage.BatchOp) (storage.Bat
 // Transaction executes fn inside a PostgreSQL transaction configured by opts,
 // rolling back on error or panic.
 func (a *Adapter) Transaction(ctx context.Context, opts *storage.TxOptions, fn func(tx storage.Tx) error) error {
-	if a == nil || a.db == nil {
-		return errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -387,8 +443,8 @@ func (a *Adapter) Transaction(ctx context.Context, opts *storage.TxOptions, fn f
 // configured with positive durations, serialization and deadlock errors
 // (SQLSTATE 40001 / 40P01) are retried with jittered backoff.
 func (a *Adapter) WithWriteTx(ctx context.Context, fn func(tx storage.Tx) error) error {
-	if a == nil || a.db == nil {
-		return errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return errClosed
 	}
 	if !a.retryEnabled {
 		return a.Transaction(ctx, nil, fn)
@@ -400,8 +456,8 @@ func (a *Adapter) WithWriteTx(ctx context.Context, fn func(tx storage.Tx) error)
 // PostgreSQL serialization and deadlock conflicts (SQLSTATE 40001 / 40P01)
 // according to cfg.
 func (a *Adapter) WithWriteTxConfig(ctx context.Context, cfg storage.WriteTxRetryConfig, fn func(tx storage.Tx) error) error {
-	if a == nil || a.db == nil {
-		return errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -416,8 +472,8 @@ func (a *Adapter) WithWriteTxConfig(ctx context.Context, cfg storage.WriteTxRetr
 // or outside-transaction DDL like CREATE INDEX CONCURRENTLY) stays on this
 // connection.
 func (a *Adapter) WithConnection(ctx context.Context, fn func(conn storage.Conn) error) error {
-	if a == nil || a.db == nil {
-		return errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -432,8 +488,8 @@ func (a *Adapter) WithConnection(ctx context.Context, fn func(conn storage.Conn)
 
 // Notify sends a PostgreSQL NOTIFY event via pg_notify($1, $2) on channel.
 func (a *Adapter) Notify(ctx context.Context, channel, payload string) error {
-	if a == nil || a.db == nil {
-		return errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -447,13 +503,15 @@ func (a *Adapter) Notify(ctx context.Context, channel, payload string) error {
 
 // Listen opens a dedicated pgx.Conn, executes LISTEN on channel synchronously
 // so notifications sent after Listen returns are not missed, and dispatches
-// each notification payload to handler in a background goroutine.
+// each notification payload in FIFO order to handler.
 //
-// Listening stops cleanly when stop() is called, when ctx is canceled, or when
-// Adapter.Close() is called.
+// Handler panics are recovered so one failing callback never terminates the
+// process. Calling stop() or Adapter.Close() from inside handler does not
+// deadlock. Transient connection drops reconnect automatically with capped
+// exponential backoff (1s -> 30s) until stop(), ctx cancellation, or Close().
 func (a *Adapter) Listen(ctx context.Context, channel string, handler func(payload string)) (func() error, error) {
-	if a == nil || a.db == nil {
-		return nil, errors.New("postgres: adapter is closed")
+	if a.isClosed() {
+		return nil, errClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -468,13 +526,6 @@ func (a *Adapter) Listen(ctx context.Context, channel string, handler func(paylo
 		return nil, errors.New("postgres: Listen requires an adapter opened with ConnectionString")
 	}
 
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return nil, errors.New("postgres: adapter is closed")
-	}
-	a.mu.Unlock()
-
 	conn, err := pgx.ConnectConfig(ctx, a.connConfig.Copy())
 	if err != nil {
 		return nil, fmt.Errorf("postgres: listen connect: %w", err)
@@ -487,8 +538,9 @@ func (a *Adapter) Listen(ctx context.Context, channel string, handler func(paylo
 	}
 
 	listenCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	entry := &activeListener{cancel: cancel, done: done}
+	connDone := make(chan struct{})
+	payloadCh := make(chan string, listenPayloadQueueSize)
+	entry := &activeListener{cancel: cancel, connDone: connDone}
 
 	a.mu.Lock()
 	if a.closed {
@@ -497,34 +549,94 @@ func (a *Adapter) Listen(ctx context.Context, channel string, handler func(paylo
 		closeCtx, cCancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		_ = conn.Close(closeCtx)
 		cCancel()
-		close(done)
-		return nil, errors.New("postgres: adapter is closed")
+		close(payloadCh)
+		close(connDone)
+		return nil, errClosed
 	}
 	a.nextID++
 	id := a.nextID
 	a.listeners[id] = entry
 	a.mu.Unlock()
 
+	// Dedicated sequential dispatcher goroutine isolates handler panics and
+	// prevents deadlocks if handler invokes stop() or Adapter.Close().
 	go func() {
+		for payload := range payloadCh {
+			func() {
+				defer func() { _ = recover() }()
+				handler(payload)
+			}()
+		}
+	}()
+
+	// Dedicated DB reader goroutine owns the pgx.Conn lifecycle and reconnects
+	// with exponential backoff after transient server disconnects.
+	go func() {
+		activeConn := conn
 		defer func() {
 			a.mu.Lock()
 			delete(a.listeners, id)
 			a.mu.Unlock()
 
-			closeCtx, cCancel := context.WithTimeout(context.Background(), cleanupTimeout)
-			_, _ = conn.Exec(closeCtx, `UNLISTEN "`+channel+`"`)
-			_ = conn.Close(closeCtx)
-			cCancel()
-			close(done)
+			if activeConn != nil {
+				closeCtx, cCancel := context.WithTimeout(context.Background(), cleanupTimeout)
+				_, _ = activeConn.Exec(closeCtx, `UNLISTEN "`+channel+`"`)
+				_ = activeConn.Close(closeCtx)
+				cCancel()
+			}
+			close(payloadCh)
+			close(connDone)
 		}()
 
+		backoff := listenInitialBackoff
 		for {
-			notification, waitErr := conn.WaitForNotification(listenCtx)
-			if waitErr != nil {
+			notification, waitErr := activeConn.WaitForNotification(listenCtx)
+			if waitErr == nil {
+				backoff = listenInitialBackoff
+				if notification != nil {
+					select {
+					case payloadCh <- notification.Payload:
+					case <-listenCtx.Done():
+						return
+					}
+				}
+				continue
+			}
+			if listenCtx.Err() != nil {
 				return
 			}
-			if notification != nil {
-				handler(notification.Payload)
+
+			closeCtx, cCancel := context.WithTimeout(context.Background(), cleanupTimeout)
+			_ = activeConn.Close(closeCtx)
+			cCancel()
+			activeConn = nil
+
+			for {
+				timer := time.NewTimer(backoff)
+				select {
+				case <-listenCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				nextConn, dialErr := pgx.ConnectConfig(listenCtx, a.connConfig.Copy())
+				if dialErr == nil {
+					if _, listenErr := nextConn.Exec(listenCtx, `LISTEN "`+channel+`"`); listenErr == nil {
+						activeConn = nextConn
+						backoff = listenInitialBackoff
+						break
+					}
+					cCtx, cCancel := context.WithTimeout(context.Background(), cleanupTimeout)
+					_ = nextConn.Close(cCtx)
+					cCancel()
+				}
+				if listenCtx.Err() != nil {
+					return
+				}
+				backoff *= 2
+				if backoff > listenMaxBackoff {
+					backoff = listenMaxBackoff
+				}
 			}
 		}
 	}()
@@ -533,7 +645,7 @@ func (a *Adapter) Listen(ctx context.Context, channel string, handler func(paylo
 	stop := func() error {
 		stopOnce.Do(func() {
 			cancel()
-			<-done
+			<-connDone
 		})
 		return nil
 	}
@@ -568,6 +680,21 @@ func (c *pgConn) Ping(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	return c.conn.PingContext(ctx)
+}
+
+// Discard closes the underlying physical PostgreSQL connection and marks it
+// bad so database/sql and pgxpool never return a session with leaked locks or
+// broken state to the pool.
+func (c *pgConn) Discard(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return c.conn.Raw(func(driverConn any) error {
+		if sc, ok := driverConn.(*stdlib.Conn); ok && sc.Conn() != nil {
+			_ = sc.Conn().Close(ctx)
+		}
+		return driver.ErrBadConn
+	})
 }
 
 func (c *pgConn) Exec(ctx context.Context, query string, args ...any) (storage.Result, error) {
@@ -710,6 +837,14 @@ func (t *pgTx) Savepoint(ctx context.Context, name string, fn func(tx storage.Tx
 		}
 	}()
 	if err := fn(t); err != nil {
+		rbCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		_, rbErr := t.tx.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+name)
+		_, relErr := t.tx.ExecContext(rbCtx, "RELEASE SAVEPOINT "+name)
+		cancel()
+		released = true
+		if rbErr != nil || relErr != nil {
+			return &savepointCleanupError{opErr: err, cleanupErr: errors.Join(rbErr, relErr)}
+		}
 		return err
 	}
 	if _, err := t.tx.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
@@ -741,7 +876,8 @@ func (t *pgTx) Batch(ctx context.Context, ops []storage.BatchOp) (storage.BatchR
 			return nil
 		})
 		if spErr != nil {
-			if opErr == nil || ctx.Err() != nil || storage.IsSerializationFailure(spErr) {
+			var spCleanup *savepointCleanupError
+			if opErr == nil || errors.As(spErr, &spCleanup) || ctx.Err() != nil || storage.IsSerializationFailure(spErr) {
 				return res, spErr
 			}
 			res.Failed++

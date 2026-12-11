@@ -8,11 +8,13 @@ import "strings"
 //
 // For DialectPostgres, splitting respects -- line comments, nested /* */ block
 // comments, single-quoted strings ('' and E'...' backslash escapes),
-// double-quoted identifiers (""), and $$ / $tag$ dollar-quoted strings.
+// double-quoted identifiers (""), $$ / $tag$ dollar-quoted strings, and
+// PostgreSQL 14+ BEGIN ATOMIC ... END SQL function bodies.
 //
 // For DialectSQLite, splitting respects -- line comments, non-nested /* */
 // block comments, '...', "...", `...` quoted strings/identifiers (with doubled
-// quote escapes), and [...] bracketed identifiers.
+// quote escapes), [...] bracketed identifiers, and CREATE TRIGGER ... BEGIN ...
+// END compound bodies.
 func SplitSQLStatements(script string, dialect Dialect) []string {
 	if dialect == DialectSQLite {
 		return splitSQLiteStatements(script)
@@ -20,11 +22,17 @@ func SplitSQLStatements(script string, dialect Dialect) []string {
 	return splitPostgresStatements(script)
 }
 
+func isWhitespaceByte(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v'
+}
+
 func splitPostgresStatements(script string) []string {
 	length := len(script)
 	var statements []string
 	var buf strings.Builder
 	i := 0
+	prevWord := ""
+	compoundDepth := 0
 
 	push := func() {
 		trimmed := strings.TrimSpace(buf.String())
@@ -32,6 +40,8 @@ func splitPostgresStatements(script string) []string {
 			statements = append(statements, trimmed)
 		}
 		buf.Reset()
+		prevWord = ""
+		compoundDepth = 0
 	}
 
 	for i < length {
@@ -87,6 +97,7 @@ func splitPostgresStatements(script string) []string {
 		if ch == '\'' {
 			escapes := i > 0 && (script[i-1] == 'E' || script[i-1] == 'e') &&
 				(i < 2 || !isIdentPartByte(script[i-2]))
+			prevWord = ""
 			buf.WriteByte(ch)
 			i++
 			for i < length {
@@ -115,6 +126,7 @@ func splitPostgresStatements(script string) []string {
 
 		// Double-quoted identifier: "..." with "" escape
 		if ch == '"' {
+			prevWord = ""
 			buf.WriteByte(ch)
 			i++
 			for i < length {
@@ -138,6 +150,7 @@ func splitPostgresStatements(script string) []string {
 		// Dollar-quoted string: $$...$$ or $tag$...$tag$
 		if ch == '$' && (i == 0 || !isIdentPartByte(script[i-1])) {
 			if tag := readDollarTag(script, i); tag != "" {
+				prevWord = ""
 				buf.WriteString(tag)
 				i += len(tag)
 				for i < length {
@@ -153,13 +166,54 @@ func splitPostgresStatements(script string) []string {
 			}
 		}
 
+		// Word tokens for BEGIN ATOMIC ... END tracking (skip single E/e before ')
+		if isIdentStartByte(ch) {
+			if (ch == 'E' || ch == 'e') && next == '\'' {
+				prevWord = ""
+				buf.WriteByte(ch)
+				i++
+				continue
+			}
+			end := i + 1
+			for end < length && (isIdentStartByte(script[end]) || isDigitByte(script[end])) {
+				end++
+			}
+			word := script[i:end]
+			buf.WriteString(word)
+			i = end
+
+			upper := strings.ToUpper(word)
+			if compoundDepth == 0 {
+				if prevWord == "BEGIN" && upper == "ATOMIC" {
+					compoundDepth = 1
+				}
+			} else {
+				switch upper {
+				case "CASE", "BEGIN":
+					compoundDepth++
+				case "END":
+					compoundDepth--
+				}
+			}
+			prevWord = upper
+			continue
+		}
+
 		// Top-level statement separator
 		if ch == ';' {
-			push()
+			if compoundDepth == 0 {
+				push()
+			} else {
+				buf.WriteByte(ch)
+				prevWord = ""
+			}
 			i++
 			continue
 		}
 
+		if !isWhitespaceByte(ch) {
+			prevWord = ""
+		}
 		buf.WriteByte(ch)
 		i++
 	}
@@ -172,6 +226,10 @@ func splitSQLiteStatements(script string) []string {
 	length := len(script)
 	var statements []string
 	from := 0
+	wordCount := 0
+	w0, w1 := "", ""
+	inTrigger := false
+	compoundDepth := 0
 
 	push := func(to int) {
 		trimmed := strings.TrimSpace(script[from:to])
@@ -179,6 +237,10 @@ func splitSQLiteStatements(script string) []string {
 			statements = append(statements, trimmed)
 		}
 		from = to + 1
+		wordCount = 0
+		w0, w1 = "", ""
+		inTrigger = false
+		compoundDepth = 0
 	}
 
 	i := 0
@@ -222,8 +284,43 @@ func splitSQLiteStatements(script string) []string {
 			} else {
 				i = length
 			}
+		case isIdentStartByte(ch):
+			end := i + 1
+			for end < length && (isIdentStartByte(script[end]) || isDigitByte(script[end])) {
+				end++
+			}
+			upper := strings.ToUpper(script[i:end])
+			i = end
+
+			switch wordCount {
+			case 0:
+				w0 = upper
+			case 1:
+				w1 = upper
+				if w0 == "CREATE" && w1 == "TRIGGER" {
+					inTrigger = true
+				}
+			case 2:
+				if w0 == "CREATE" && (w1 == "TEMP" || w1 == "TEMPORARY") && upper == "TRIGGER" {
+					inTrigger = true
+				}
+			}
+			wordCount++
+
+			if inTrigger {
+				switch upper {
+				case "BEGIN", "CASE":
+					compoundDepth++
+				case "END":
+					if compoundDepth > 0 {
+						compoundDepth--
+					}
+				}
+			}
 		case ch == ';':
-			push(i)
+			if compoundDepth == 0 {
+				push(i)
+			}
 			i++
 		default:
 			i++

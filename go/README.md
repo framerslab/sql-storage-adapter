@@ -32,6 +32,7 @@ package main
 import (
 	"context"
 	"log"
+	"os"
 
 	storage "github.com/framerslab/sql-storage-adapter/go"
 	"github.com/framerslab/sql-storage-adapter/go/sqlite"
@@ -39,6 +40,9 @@ import (
 
 func main() {
 	ctx := context.Background()
+	if err := os.MkdirAll("./data", 0o755); err != nil {
+		log.Fatal(err)
+	}
 	db, err := sqlite.Open(ctx, sqlite.Options{
 		FilePath: "./data/app.sqlite3",
 		Segment:  "billing", // opens ./data/app-billing.sqlite3
@@ -47,6 +51,15 @@ func main() {
 		log.Fatal(err)
 	}
 	defer db.Close()
+
+	if err := db.ExecScript(ctx, `
+		CREATE TABLE IF NOT EXISTS invoices (
+			id TEXT PRIMARY KEY,
+			total INTEGER NOT NULL
+		);
+	`); err != nil {
+		log.Fatal(err)
+	}
 
 	err = db.WithWriteTx(ctx, func(tx storage.Tx) error {
 		_, err := tx.Exec(ctx, "INSERT INTO invoices (id, total) VALUES ($1, $2)", "inv_1", 4900)

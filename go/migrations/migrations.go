@@ -67,8 +67,8 @@ type Options struct {
 	// ChecksumColumn is the column storing each file's lowercase hex SHA-256.
 	// Default: "checksum".
 	ChecksumColumn string
-	// LockKey is the numeric PostgreSQL advisory lock key. Default: 724313571.
-	// Ignored when LockKeyText is non-empty.
+	// LockKey is the numeric PostgreSQL advisory lock key. Defaults to
+	// DefaultLockKey (724313571) when 0. Ignored when LockKeyText is non-empty.
 	LockKey int64
 	// LockKeyText, when non-empty, hashes the string with PostgreSQL hashtext()
 	// as the advisory lock key instead of using LockKey.
@@ -118,6 +118,14 @@ type resolvedOptions struct {
 type migrationWithChecksum struct {
 	Migration
 	checksum string
+}
+
+type sqlStateError interface {
+	SQLState() string
+}
+
+type sessionDiscarder interface {
+	Discard(ctx context.Context) error
 }
 
 // SHA256Hex computes the lowercase hex SHA-256 digest of text's exact UTF-8 bytes.
@@ -371,6 +379,22 @@ func compareLedger(list []migrationWithChecksum, ledger map[string]string) Repor
 	return report
 }
 
+func validateLedgerState(state Report, unknownPolicy UnknownPolicy) error {
+	if len(state.Changed) > 0 {
+		return fmt.Errorf(
+			"migrations: applied migrations differ from files given: %s (an applied migration must never change)",
+			strings.Join(state.Changed, ", "),
+		)
+	}
+	if len(state.Unknown) > 0 && unknownPolicy == UnknownRefuse {
+		return fmt.Errorf(
+			"migrations: database has applied migrations missing from list: %s (run newer code or set UnknownPolicy to UnknownIgnore)",
+			strings.Join(state.Unknown, ", "),
+		)
+	}
+	return nil
+}
+
 // Status compares migrations against the ledger without applying any
 // migrations. It creates the ledger table if missing.
 func Status(ctx context.Context, adapter storage.Adapter, list []Migration, opts Options) (Report, error) {
@@ -398,7 +422,8 @@ func Status(ctx context.Context, adapter storage.Adapter, list []Migration, opts
 // a pinned connection on PostgreSQL).
 //
 // Run refuses to start if any already-applied migration's checksum changed, or
-// if unknown rows exist in the ledger when UnknownPolicy is UnknownRefuse.
+// if unknown rows exist in the ledger when UnknownPolicy is UnknownRefuse, and
+// re-checks the ledger state under the lock before applying each migration.
 func Run(ctx context.Context, adapter storage.Adapter, list []Migration, opts Options) (Report, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -417,17 +442,8 @@ func Run(ctx context.Context, adapter storage.Adapter, list []Migration, opts Op
 		return Report{}, err
 	}
 	before := compareLedger(hashed, ledger)
-	if len(before.Changed) > 0 {
-		return Report{}, fmt.Errorf(
-			"migrations: applied migrations differ from files given: %s (an applied migration must never change)",
-			strings.Join(before.Changed, ", "),
-		)
-	}
-	if len(before.Unknown) > 0 && r.unknown == UnknownRefuse {
-		return Report{}, fmt.Errorf(
-			"migrations: database has applied migrations missing from list: %s (run newer code or set UnknownPolicy to UnknownIgnore)",
-			strings.Join(before.Unknown, ", "),
-		)
+	if err := validateLedgerState(before, r.unknown); err != nil {
+		return Report{}, err
 	}
 
 	report := Report{
@@ -446,9 +462,9 @@ func Run(ctx context.Context, adapter storage.Adapter, list []Migration, opts Op
 		var applied bool
 		var applyErr error
 		if isOutsideTransaction(m.SQL, r.marker) {
-			applied, applyErr = applyOutside(ctx, adapter, r, m)
+			applied, applyErr = applyOutside(ctx, adapter, r, hashed, m)
 		} else {
-			applied, applyErr = applyInside(ctx, adapter, r, m)
+			applied, applyErr = applyInside(ctx, adapter, r, hashed, m)
 		}
 		if applyErr != nil {
 			return report, fmt.Errorf("migration %s failed: %w", m.Name, applyErr)
@@ -470,26 +486,22 @@ func isOutsideTransaction(sqlText, marker string) bool {
 	return strings.TrimSpace(firstLine) == marker
 }
 
-func recordedChecksum(ctx context.Context, exec storage.Executor, r *resolvedOptions, name string) (string, bool, error) {
-	var checksum string
-	err := exec.QueryRow(ctx, fmt.Sprintf("SELECT %s FROM %s WHERE name = ?", r.checksumColumn, r.table), name).Scan(&checksum)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
+func checkUnderLock(ctx context.Context, exec storage.Executor, r *resolvedOptions, all []migrationWithChecksum, m migrationWithChecksum) (alreadyApplied bool, err error) {
+	ledger, err := readLedgerRows(ctx, exec, r)
 	if err != nil {
-		return "", false, err
+		return false, err
 	}
-	return checksum, true, nil
-}
-
-func checkAlreadyApplied(m migrationWithChecksum, checksum string, found bool) (bool, error) {
-	if !found {
-		return false, nil
+	state := compareLedger(all, ledger)
+	if err := validateLedgerState(state, r.unknown); err != nil {
+		return false, err
 	}
-	if checksum != m.checksum {
-		return false, fmt.Errorf("applied with checksum %s and now reads %s", checksum, m.checksum)
+	if checksum, ok := ledger[m.Name]; ok {
+		if checksum != m.checksum {
+			return false, fmt.Errorf("applied with checksum %s and now reads %s", checksum, m.checksum)
+		}
+		return true, nil
 	}
-	return true, nil
+	return false, nil
 }
 
 func recordMigration(ctx context.Context, exec storage.Executor, r *resolvedOptions, m migrationWithChecksum) error {
@@ -497,15 +509,11 @@ func recordMigration(ctx context.Context, exec storage.Executor, r *resolvedOpti
 	return err
 }
 
-func applyInside(ctx context.Context, adapter storage.Adapter, r *resolvedOptions, m migrationWithChecksum) (bool, error) {
+func applyInside(ctx context.Context, adapter storage.Adapter, r *resolvedOptions, all []migrationWithChecksum, m migrationWithChecksum) (bool, error) {
 	applied := false
 	err := inLockedTx(ctx, adapter, r, func(tx storage.Tx) error {
 		applied = false
-		checksum, found, err := recordedChecksum(ctx, tx, r, m.Name)
-		if err != nil {
-			return err
-		}
-		already, err := checkAlreadyApplied(m, checksum, found)
+		already, err := checkUnderLock(ctx, tx, r, all, m)
 		if err != nil || already {
 			return err
 		}
@@ -521,13 +529,9 @@ func applyInside(ctx context.Context, adapter storage.Adapter, r *resolvedOption
 	return applied, err
 }
 
-func applyOutside(ctx context.Context, adapter storage.Adapter, r *resolvedOptions, m migrationWithChecksum) (bool, error) {
+func applyOutside(ctx context.Context, adapter storage.Adapter, r *resolvedOptions, all []migrationWithChecksum, m migrationWithChecksum) (bool, error) {
 	runWork := func(exec storage.Executor) (bool, error) {
-		checksum, found, err := recordedChecksum(ctx, exec, r, m.Name)
-		if err != nil {
-			return false, err
-		}
-		already, err := checkAlreadyApplied(m, checksum, found)
+		already, err := checkUnderLock(ctx, exec, r, all, m)
 		if err != nil || already {
 			return false, err
 		}
@@ -545,14 +549,30 @@ func applyOutside(ctx context.Context, adapter storage.Adapter, r *resolvedOptio
 	}
 
 	var applied bool
-	err := adapter.WithConnection(ctx, func(conn storage.Conn) error {
+	err := adapter.WithConnection(ctx, func(conn storage.Conn) (retErr error) {
 		if _, err := conn.Exec(ctx, r.lock.sessionSQL, r.lock.arg); err != nil {
 			return fmt.Errorf("acquire session advisory lock: %w", err)
 		}
 		defer func() {
 			uCtx, cancel := context.WithTimeout(context.Background(), unlockTimeout)
-			_, _ = conn.Exec(uCtx, r.lock.unlockSQL, r.lock.arg)
-			cancel()
+			defer cancel()
+			if retErr != nil {
+				// Clear any aborted transaction a failing script may have left
+				// open so pg_advisory_unlock can run on the session.
+				_, _ = conn.Exec(uCtx, "ROLLBACK")
+			}
+			var unlocked bool
+			uErr := conn.QueryRow(uCtx, r.lock.unlockSQL, r.lock.arg).Scan(&unlocked)
+			if uErr != nil || !unlocked {
+				// Destroy the physical session so PostgreSQL drops the session
+				// advisory lock instead of returning a locked connection to the pool.
+				if d, ok := conn.(sessionDiscarder); ok {
+					_ = d.Discard(uCtx)
+				}
+				if uErr != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("release session advisory lock: %w", uErr))
+				}
+			}
 		}()
 		var workErr error
 		applied, workErr = runWork(conn)
@@ -561,9 +581,25 @@ func applyOutside(ctx context.Context, adapter storage.Adapter, r *resolvedOptio
 	return applied, err
 }
 
+func isDuplicateColumnError(err error, dialect storage.Dialect) bool {
+	if err == nil {
+		return false
+	}
+	if dialect == storage.DialectPostgres {
+		var se sqlStateError
+		if errors.As(err, &se) {
+			return se.SQLState() == "42701"
+		}
+		msg := strings.ToLower(err.Error())
+		return strings.Contains(msg, "sqlstate 42701") || strings.Contains(msg, "already exists")
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "duplicate column name")
+}
+
 // EnsureColumnExists adds column with definition to table when it does not
-// already exist, returning true when the column was added and false when it
-// already existed. On PostgreSQL, table may be schema-qualified ("app.notes").
+// already exist, returning true when this call added the column and false when
+// it already existed (including when another concurrent caller added it first).
+// On PostgreSQL, table may be schema-qualified ("app.notes").
 func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, column, definition string) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -603,7 +639,10 @@ func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, col
 		if schema != "" {
 			tableRef = schema + "." + name
 		}
-		if _, err := adapter.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s", tableRef, column, definition)); err != nil {
+		if _, err := adapter.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableRef, column, definition)); err != nil {
+			if isDuplicateColumnError(err, storage.DialectPostgres) {
+				return false, nil
+			}
 			return false, err
 		}
 		return true, nil
@@ -638,6 +677,9 @@ func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, col
 		return false, nil
 	}
 	if _, err := adapter.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+		if isDuplicateColumnError(err, storage.DialectSQLite) {
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil

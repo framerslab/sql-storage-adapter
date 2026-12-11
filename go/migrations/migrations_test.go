@@ -243,6 +243,39 @@ func runAdapterMigrationSuite(t *testing.T, openAdapter func(t *testing.T) stora
 		t.Fatal("expected EnsureColumnExists to reject invalid table identifier")
 	}
 
+	// Concurrent EnsureColumnExists must return true for exactly one caller and zero errors.
+	const colWorkers = 4
+	var colWg sync.WaitGroup
+	addedCh := make(chan bool, colWorkers)
+	colErrCh := make(chan error, colWorkers)
+	for range colWorkers {
+		colWg.Add(1)
+		go func() {
+			defer colWg.Done()
+			added, cErr := migrations.EnsureColumnExists(ctx, db, notes, "concurrent_col", "TEXT NOT NULL DEFAULT ''")
+			if cErr != nil {
+				colErrCh <- cErr
+				return
+			}
+			addedCh <- added
+		}()
+	}
+	colWg.Wait()
+	close(addedCh)
+	close(colErrCh)
+	for cErr := range colErrCh {
+		t.Fatalf("concurrent EnsureColumnExists failed: %v", cErr)
+	}
+	addedCount := 0
+	for a := range addedCh {
+		if a {
+			addedCount++
+		}
+	}
+	if addedCount != 1 {
+		t.Fatalf("concurrent EnsureColumnExists returned true %d times, want 1", addedCount)
+	}
+
 	// TableOrViewExists for table, view, and missing table
 	if ok, err := migrations.TableOrViewExists(ctx, db, notes); err != nil || !ok {
 		t.Fatalf("TableOrViewExists(%s): ok=%v err=%v", notes, ok, err)

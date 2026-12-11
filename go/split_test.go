@@ -65,6 +65,19 @@ func TestSplitSQLStatementsPostgres(t *testing.T) {
 			script: "SELECT $1, $2 FROM t WHERE id = $3; SELECT 1",
 			want:   []string{"SELECT $1, $2 FROM t WHERE id = $3", "SELECT 1"},
 		},
+		{
+			name:   "postgres BEGIN ATOMIC function body with nested CASE END is not split",
+			script: "CREATE FUNCTION add_pos(a int, b int) RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT CASE WHEN a > 0 THEN a + b ELSE b END; END; SELECT add_pos(1, 2);",
+			want: []string{
+				"CREATE FUNCTION add_pos(a int, b int) RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT CASE WHEN a > 0 THEN a + b ELSE b END; END",
+				"SELECT add_pos(1, 2)",
+			},
+		},
+		{
+			name:   "plain BEGIN transaction still splits normally",
+			script: "BEGIN; SELECT 1; COMMIT;",
+			want:   []string{"BEGIN", "SELECT 1", "COMMIT"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -97,5 +110,22 @@ func TestSplitSQLStatementsSQLite(t *testing.T) {
 
 	if empty := storage.SplitSQLStatements(" ;; \n", storage.DialectSQLite); len(empty) != 0 {
 		t.Fatalf("expected empty slice, got %#v", empty)
+	}
+
+	triggerScript := "CREATE TRIGGER log_ins AFTER INSERT ON items BEGIN " +
+		"INSERT INTO audit VALUES (NEW.id, CASE WHEN NEW.v > 0 THEN 'pos' ELSE 'neg' END); " +
+		"UPDATE counts SET n = n + 1; END; SELECT 1;"
+	wantTrigger := []string{
+		"CREATE TRIGGER log_ins AFTER INSERT ON items BEGIN " +
+			"INSERT INTO audit VALUES (NEW.id, CASE WHEN NEW.v > 0 THEN 'pos' ELSE 'neg' END); " +
+			"UPDATE counts SET n = n + 1; END",
+		"SELECT 1",
+	}
+	if got := storage.SplitSQLStatements(triggerScript, storage.DialectSQLite); !reflect.DeepEqual(got, wantTrigger) {
+		t.Fatalf("SQLite trigger split =\n  %#v\nwant:\n  %#v", got, wantTrigger)
+	}
+
+	if got := storage.SplitSQLStatements("BEGIN; INSERT INTO t VALUES (1); COMMIT;", storage.DialectSQLite); !reflect.DeepEqual(got, []string{"BEGIN", "INSERT INTO t VALUES (1)", "COMMIT"}) {
+		t.Fatalf("SQLite plain tx split = %#v", got)
 	}
 }

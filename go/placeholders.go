@@ -12,6 +12,7 @@ type scanRules struct {
 	dollarQuotes   bool
 	escapeStrings  bool
 	backticks      bool
+	brackets       bool
 }
 
 type sqlSegment struct {
@@ -20,8 +21,8 @@ type sqlSegment struct {
 }
 
 var (
-	postgresScanRules = scanRules{nestedComments: true, dollarQuotes: true, escapeStrings: true, backticks: false}
-	sqliteScanRules   = scanRules{nestedComments: false, dollarQuotes: false, escapeStrings: false, backticks: true}
+	postgresScanRules = scanRules{nestedComments: true, dollarQuotes: true, escapeStrings: true, backticks: false, brackets: false}
+	sqliteScanRules   = scanRules{nestedComments: false, dollarQuotes: false, escapeStrings: false, backticks: true, brackets: true}
 )
 
 func isIdentStartByte(ch byte) bool {
@@ -158,6 +159,16 @@ func scanSQL(sqlText string, rules scanRules) []sqlSegment {
 			}
 			if end > length {
 				end = length
+			}
+			keep(i, end)
+			i = end
+			continue
+		}
+
+		if rules.brackets && ch == '[' {
+			end := length
+			if closeIdx := strings.IndexByte(sqlText[i+1:], ']'); closeIdx >= 0 {
+				end = i + 1 + closeIdx + 1
 			}
 			keep(i, end)
 			i = end

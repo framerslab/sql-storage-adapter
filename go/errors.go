@@ -18,12 +18,12 @@ type sqliteCodedError interface {
 }
 
 const (
-	sqlitePrimaryBusy           = 5
-	sqlitePrimaryLocked         = 6
-	sqliteConstraintForeignKey  = 787  // SQLITE_CONSTRAINT_FOREIGNKEY  (19 | 3<<8)
-	sqliteConstraintPrimaryKey  = 1555 // SQLITE_CONSTRAINT_PRIMARYKEY  (19 | 6<<8)
-	sqliteConstraintUnique      = 2067 // SQLITE_CONSTRAINT_UNIQUE      (19 | 8<<8)
-	sqliteConstraintRowID       = 2579 // SQLITE_CONSTRAINT_ROWID       (19 | 10<<8)
+	sqlitePrimaryBusy          = 5
+	sqlitePrimaryLocked        = 6
+	sqliteConstraintForeignKey = 787  // SQLITE_CONSTRAINT_FOREIGNKEY  (19 | 3<<8)
+	sqliteConstraintPrimaryKey = 1555 // SQLITE_CONSTRAINT_PRIMARYKEY  (19 | 6<<8)
+	sqliteConstraintUnique     = 2067 // SQLITE_CONSTRAINT_UNIQUE      (19 | 8<<8)
+	sqliteConstraintRowID      = 2579 // SQLITE_CONSTRAINT_ROWID       (19 | 10<<8)
 )
 
 func isContextErr(err error) bool {
@@ -55,13 +55,15 @@ func IsUniqueViolation(err error) bool {
 	if err == nil || isContextErr(err) {
 		return false
 	}
-	if state, ok := sqlStateOf(err); ok && state == "23505" {
-		return true
+	if state, ok := sqlStateOf(err); ok {
+		return state == "23505"
 	}
 	if code, ok := sqliteCodeOf(err); ok {
 		switch code {
 		case sqliteConstraintUnique, sqliteConstraintPrimaryKey, sqliteConstraintRowID:
 			return true
+		default:
+			return false
 		}
 	}
 	msg := strings.ToLower(err.Error())
@@ -79,14 +81,12 @@ func IsBusyOrLocked(err error) bool {
 	if err == nil || isContextErr(err) {
 		return false
 	}
-	if state, ok := sqlStateOf(err); ok && strings.EqualFold(state, "55P03") {
-		return true
+	if state, ok := sqlStateOf(err); ok {
+		return strings.EqualFold(state, "55P03")
 	}
 	if code, ok := sqliteCodeOf(err); ok {
 		primary := code & 0xff
-		if primary == sqlitePrimaryBusy || primary == sqlitePrimaryLocked {
-			return true
-		}
+		return primary == sqlitePrimaryBusy || primary == sqlitePrimaryLocked
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "sqlite_busy") ||
@@ -103,11 +103,11 @@ func IsForeignKeyViolation(err error) bool {
 	if err == nil || isContextErr(err) {
 		return false
 	}
-	if state, ok := sqlStateOf(err); ok && state == "23503" {
-		return true
+	if state, ok := sqlStateOf(err); ok {
+		return state == "23503"
 	}
-	if code, ok := sqliteCodeOf(err); ok && code == sqliteConstraintForeignKey {
-		return true
+	if code, ok := sqliteCodeOf(err); ok {
+		return code == sqliteConstraintForeignKey
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "sqlstate 23503") ||
@@ -124,9 +124,10 @@ func IsSerializationFailure(err error) bool {
 		return false
 	}
 	if state, ok := sqlStateOf(err); ok {
-		if state == "40001" || strings.EqualFold(state, "40P01") {
-			return true
-		}
+		return state == "40001" || strings.EqualFold(state, "40P01")
+	}
+	if _, ok := sqliteCodeOf(err); ok {
+		return false
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "sqlstate 40001") ||

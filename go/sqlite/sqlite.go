@@ -41,6 +41,8 @@ type Options struct {
 	// ForeignKeys explicitly sets PRAGMA foreign_keys ON or OFF when non-nil.
 	ForeignKeys *bool
 	// MaxOpenConns sets sql.DB MaxOpenConns and MaxIdleConns. Default: 1.
+	// Private in-memory databases without cache=shared always clamp to 1 so
+	// pooled operations share the same database instance.
 	MaxOpenConns int
 	// Retry configures jittered backoff for transient SQLITE_BUSY/SQLITE_LOCKED errors.
 	Retry storage.WriteTxRetryConfig
@@ -94,6 +96,22 @@ var allowedSynchronousModes = map[string]string{
 type errValuer struct{ err error }
 
 func (e errValuer) Value() (driver.Value, error) { return nil, e.err }
+
+// savepointCleanupError indicates that rolling back or releasing a savepoint
+// failed (for example, when an ON CONFLICT ROLLBACK statement aborted the
+// surrounding transaction).
+type savepointCleanupError struct {
+	opErr      error
+	cleanupErr error
+}
+
+func (e *savepointCleanupError) Error() string {
+	return fmt.Sprintf("sqlite: savepoint cleanup failed after %v: %v", e.opErr, e.cleanupErr)
+}
+
+func (e *savepointCleanupError) Unwrap() []error {
+	return []error{e.opErr, e.cleanupErr}
+}
 
 // Open opens and initializes a SQLite database using modernc.org/sqlite.
 func Open(ctx context.Context, opts Options) (*Adapter, error) {
@@ -154,7 +172,7 @@ func Open(ctx context.Context, opts Options) (*Adapter, error) {
 	}
 
 	maxOpen := opts.MaxOpenConns
-	if maxOpen <= 0 {
+	if maxOpen <= 0 || (inMem && !strings.Contains(resolvedPath, "cache=shared")) {
 		maxOpen = 1
 	}
 
@@ -249,21 +267,25 @@ func buildDSN(
 
 	// Apply busy_timeout first so subsequent initialization pragmas (such as
 	// journal_mode=WAL) wait cleanly if another connection briefly holds a lock.
-	pragmas := []string{fmt.Sprintf("busy_timeout(%d)", busyMs)}
+	leadingPragmas := []string{fmt.Sprintf("busy_timeout(%d)", busyMs)}
+	var trailingPragmas []string
 	if readOnly {
-		if !inMem && q.Get("mode") == "" {
+		if !inMem {
+			// Force mode=ro even if the input file: URI carried mode=rw/rwc.
 			q.Set("mode", "ro")
 		}
-		pragmas = append(pragmas, "query_only(ON)")
+		// Apply query_only(ON) after any URI-supplied pragmas so a URI cannot
+		// disable read-only enforcement.
+		trailingPragmas = append(trailingPragmas, "query_only(ON)")
 	} else {
 		if !inMem && journalMode != "" {
-			pragmas = append(pragmas, fmt.Sprintf("journal_mode(%s)", journalMode))
+			leadingPragmas = append(leadingPragmas, fmt.Sprintf("journal_mode(%s)", journalMode))
 		}
 		if !inMem && journalSizeLimit > 0 {
-			pragmas = append(pragmas, fmt.Sprintf("journal_size_limit(%d)", journalSizeLimit))
+			leadingPragmas = append(leadingPragmas, fmt.Sprintf("journal_size_limit(%d)", journalSizeLimit))
 		}
 		if synchronous != "" {
-			pragmas = append(pragmas, fmt.Sprintf("synchronous(%s)", synchronous))
+			leadingPragmas = append(leadingPragmas, fmt.Sprintf("synchronous(%s)", synchronous))
 		}
 		if q.Get("_txlock") == "" {
 			q.Set("_txlock", "immediate")
@@ -271,16 +293,17 @@ func buildDSN(
 	}
 	if foreignKeys != nil {
 		if *foreignKeys {
-			pragmas = append(pragmas, "foreign_keys(ON)")
+			trailingPragmas = append(trailingPragmas, "foreign_keys(ON)")
 		} else {
-			pragmas = append(pragmas, "foreign_keys(OFF)")
+			trailingPragmas = append(trailingPragmas, "foreign_keys(OFF)")
 		}
 	}
 
 	existingPragmas := q["_pragma"]
-	combinedPragmas := make([]string, 0, len(pragmas)+len(existingPragmas))
-	combinedPragmas = append(combinedPragmas, pragmas...)
+	combinedPragmas := make([]string, 0, len(leadingPragmas)+len(existingPragmas)+len(trailingPragmas))
+	combinedPragmas = append(combinedPragmas, leadingPragmas...)
 	combinedPragmas = append(combinedPragmas, existingPragmas...)
+	combinedPragmas = append(combinedPragmas, trailingPragmas...)
 	q["_pragma"] = combinedPragmas
 
 	return baseURI + "?" + q.Encode(), nil
@@ -292,6 +315,81 @@ func sqliteURIPath(path string) string {
 		return "/" + path
 	}
 	return path
+}
+
+// leadingSQLKeyword returns the first uppercase SQL keyword in stmt past
+// leading whitespace and comments, or "" if none is present.
+func leadingSQLKeyword(stmt string) string {
+	n := len(stmt)
+	i := 0
+	for i < n {
+		c := stmt[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' {
+			i++
+			continue
+		}
+		if c == '-' && i+1 < n && stmt[i+1] == '-' {
+			if nl := strings.IndexByte(stmt[i+2:], '\n'); nl >= 0 {
+				i = i + 2 + nl + 1
+				continue
+			}
+			return ""
+		}
+		if c == '/' && i+1 < n && stmt[i+1] == '*' {
+			if end := strings.Index(stmt[i+2:], "*/"); end >= 0 {
+				i = i + 2 + end + 2
+				continue
+			}
+			return ""
+		}
+		break
+	}
+	start := i
+	for i < n && ((stmt[i] >= 'A' && stmt[i] <= 'Z') || (stmt[i] >= 'a' && stmt[i] <= 'z')) {
+		i++
+	}
+	return strings.ToUpper(stmt[start:i])
+}
+
+func scriptHasExplicitTxControl(stmts []string) bool {
+	for _, stmt := range stmts {
+		switch leadingSQLKeyword(stmt) {
+		case "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE":
+			return true
+		}
+	}
+	return false
+}
+
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func execSQLiteScript(ctx context.Context, execer sqlExecer, retry storage.WriteTxRetryConfig, script string) error {
+	if strings.TrimSpace(script) == "" {
+		return nil
+	}
+	stmts := storage.SplitSQLStatements(script, storage.DialectSQLite)
+	if len(stmts) == 0 {
+		return nil
+	}
+	// Scripts that manage their own transaction boundaries run verbatim once so
+	// retries never replay partial transaction state.
+	if scriptHasExplicitTxControl(stmts) {
+		_, err := execer.ExecContext(ctx, script)
+		return err
+	}
+	// Run statements individually with per-statement busy retries so contention
+	// on statement N never replays statements 0..N-1.
+	for _, stmt := range stmts {
+		if err := storage.WithRetry(ctx, retry, storage.IsBusyOrLocked, func() error {
+			_, err := execer.ExecContext(ctx, stmt)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Path returns the resolved database path (including any segment suffix).
@@ -365,7 +463,8 @@ func (a *Adapter) Exec(ctx context.Context, query string, args ...any) (storage.
 }
 
 // ExecScript executes a multi-statement SQL script, retrying transient
-// SQLITE_BUSY/SQLITE_LOCKED errors.
+// SQLITE_BUSY/SQLITE_LOCKED errors per statement without replaying earlier
+// statements that already committed.
 func (a *Adapter) ExecScript(ctx context.Context, script string) error {
 	if a == nil || a.db == nil {
 		return errors.New("sqlite: adapter is closed")
@@ -373,13 +472,7 @@ func (a *Adapter) ExecScript(ctx context.Context, script string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(script) == "" {
-		return nil
-	}
-	return storage.WithRetry(ctx, a.retry, storage.IsBusyOrLocked, func() error {
-		_, err := a.db.ExecContext(ctx, script)
-		return err
-	})
+	return execSQLiteScript(ctx, a.db, a.retry, script)
 }
 
 // Query executes a query returning rows, translating $n placeholders and
@@ -452,9 +545,8 @@ func (a *Adapter) Batch(ctx context.Context, ops []storage.BatchOp) (storage.Bat
 // COMMIT.
 //
 // Read-only transactions (opts != nil && opts.ReadOnly) pin a connection,
-// enable PRAGMA query_only = ON, execute BEGIN DEFERRED, and unconditionally
-// restore PRAGMA query_only = OFF before returning the connection to the pool
-// (unless the adapter itself was opened ReadOnly).
+// enable PRAGMA query_only = ON (restoring its prior value afterward), execute
+// BEGIN DEFERRED, and always conclude with ROLLBACK so no write can ever commit.
 func (a *Adapter) Transaction(ctx context.Context, opts *storage.TxOptions, fn func(tx storage.Tx) error) error {
 	if a == nil || a.db == nil {
 		return errors.New("sqlite: adapter is closed")
@@ -543,36 +635,34 @@ func runWriteTxOnce(ctx context.Context, conn *sql.Conn, fn func(tx storage.Tx) 
 
 func runReadOnlyTxOnConn(ctx context.Context, conn *sql.Conn, adapterReadOnly bool, fn func(tx storage.Tx) error) error {
 	if !adapterReadOnly {
-		if _, err := conn.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
-			return fmt.Errorf("sqlite: enable query_only: %w", err)
+		var prevQueryOnly int
+		if err := conn.QueryRowContext(ctx, "PRAGMA query_only").Scan(&prevQueryOnly); err != nil {
+			return fmt.Errorf("sqlite: read query_only: %w", err)
 		}
-		defer func() {
-			resetCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-			_, _ = conn.ExecContext(resetCtx, "PRAGMA query_only = OFF")
-			cancel()
-		}()
+		if prevQueryOnly == 0 {
+			if _, err := conn.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
+				return fmt.Errorf("sqlite: enable query_only: %w", err)
+			}
+			defer func() {
+				resetCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+				_, _ = conn.ExecContext(resetCtx, "PRAGMA query_only = OFF")
+				cancel()
+			}()
+		}
 	}
 
 	if _, err := conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
 		return fmt.Errorf("sqlite: begin deferred: %w", err)
 	}
-	committed := false
+	// Always ROLLBACK read-only transactions so even a callback that tampers
+	// with PRAGMA query_only can never commit mutations.
 	defer func() {
-		if !committed {
-			rbCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-			_, _ = conn.ExecContext(rbCtx, "ROLLBACK")
-			cancel()
-		}
+		rbCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		_, _ = conn.ExecContext(rbCtx, "ROLLBACK")
+		cancel()
 	}()
 
-	if err := fn(&sqliteTx{conn: conn}); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return fmt.Errorf("sqlite: commit read-only tx: %w", err)
-	}
-	committed = true
-	return nil
+	return fn(&sqliteTx{conn: conn})
 }
 
 type sqliteConn struct {
@@ -614,13 +704,7 @@ func (c *sqliteConn) ExecScript(ctx context.Context, script string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(script) == "" {
-		return nil
-	}
-	return storage.WithRetry(ctx, c.retry, storage.IsBusyOrLocked, func() error {
-		_, err := c.conn.ExecContext(ctx, script)
-		return err
-	})
+	return execSQLiteScript(ctx, c.conn, c.retry, script)
 }
 
 func (c *sqliteConn) Query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
@@ -756,6 +840,14 @@ func (t *sqliteTx) Savepoint(ctx context.Context, name string, fn func(tx storag
 		}
 	}()
 	if err := fn(t); err != nil {
+		rbCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		_, rbErr := t.conn.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+name)
+		_, relErr := t.conn.ExecContext(rbCtx, "RELEASE SAVEPOINT "+name)
+		cancel()
+		released = true
+		if rbErr != nil || relErr != nil {
+			return &savepointCleanupError{opErr: err, cleanupErr: errors.Join(rbErr, relErr)}
+		}
 		return err
 	}
 	if _, err := t.conn.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
@@ -792,7 +884,8 @@ func (t *sqliteTx) Batch(ctx context.Context, ops []storage.BatchOp) (storage.Ba
 			return nil
 		})
 		if spErr != nil {
-			if opErr == nil || ctx.Err() != nil || storage.IsBusyOrLocked(spErr) {
+			var spCleanup *savepointCleanupError
+			if opErr == nil || errors.As(spErr, &spCleanup) || ctx.Err() != nil || storage.IsBusyOrLocked(spErr) {
 				return res, spErr
 			}
 			res.Failed++

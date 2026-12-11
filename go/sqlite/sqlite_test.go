@@ -394,3 +394,108 @@ func TestConcurrentMultiConnectionBusyRetry(t *testing.T) {
 		t.Fatalf("total rows = %d, want %d", total, workers*writesPerWorker)
 	}
 }
+
+func TestReadOnlyEnforcedOverWritableURIAndPreservesQueryOnly(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "strict_ro.sqlite3")
+
+	rw, err := sqlite.Open(ctx, sqlite.Options{FilePath: dbPath})
+	if err != nil {
+		t.Fatalf("Open rw: %v", err)
+	}
+	if err := rw.ExecScript(ctx, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"); err != nil {
+		_ = rw.Close()
+		t.Fatalf("create table: %v", err)
+	}
+	_ = rw.Close()
+
+	// Even when the file: URI explicitly asks for mode=rwc and query_only(OFF),
+	// ReadOnly: true must enforce read-only access.
+	uri := "file:" + filepath.ToSlash(dbPath) + "?mode=rwc&_pragma=query_only(OFF)"
+	ro, err := sqlite.Open(ctx, sqlite.Options{FilePath: uri, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("Open ro URI: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	if _, err := ro.Exec(ctx, "INSERT INTO notes (id, body) VALUES (1, 'nope')"); err == nil {
+		t.Fatal("expected ReadOnly: true to reject writes despite writable file URI params")
+	}
+
+	// On a writable adapter, a read-only transaction must neither commit writes
+	// if a callback toggles PRAGMA query_only OFF nor erase pre-existing
+	// PRAGMA query_only ON on a pinned connection.
+	rw2, err := sqlite.Open(ctx, sqlite.Options{FilePath: dbPath})
+	if err != nil {
+		t.Fatalf("Open rw2: %v", err)
+	}
+	defer func() { _ = rw2.Close() }()
+
+	if err := rw2.Transaction(ctx, &storage.TxOptions{ReadOnly: true}, func(tx storage.Tx) error {
+		_, _ = tx.Exec(ctx, "PRAGMA query_only = OFF")
+		_, _ = tx.Exec(ctx, "INSERT INTO notes (id, body) VALUES (9, 'sneaky')")
+		return nil
+	}); err != nil {
+		t.Fatalf("read-only tx: %v", err)
+	}
+	var count int
+	if err := rw2.QueryRow(ctx, "SELECT COUNT(*) FROM notes WHERE id = 9").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("read-only tx committed a write after toggling query_only: count=%d err=%v", count, err)
+	}
+
+	if err := rw2.WithConnection(ctx, func(conn storage.Conn) error {
+		if _, err := conn.Exec(ctx, "PRAGMA query_only = ON"); err != nil {
+			return err
+		}
+		if err := conn.Transaction(ctx, &storage.TxOptions{ReadOnly: true}, func(tx storage.Tx) error {
+			var c int
+			return tx.QueryRow(ctx, "SELECT COUNT(*) FROM notes").Scan(&c)
+		}); err != nil {
+			return err
+		}
+		var qOnly int
+		if err := conn.QueryRow(ctx, "PRAGMA query_only").Scan(&qOnly); err != nil {
+			return err
+		}
+		if qOnly != 1 {
+			t.Fatalf("PRAGMA query_only = %d after read-only tx, want 1 (preserved)", qOnly)
+		}
+		_, _ = conn.Exec(ctx, "PRAGMA query_only = OFF")
+		return nil
+	}); err != nil {
+		t.Fatalf("WithConnection: %v", err)
+	}
+}
+
+func TestBatchInsertOrRollbackAbortsWholeBatchAndInMemoryClampsMaxConns(t *testing.T) {
+	ctx := context.Background()
+
+	// Private :memory: with MaxOpenConns > 1 must clamp to 1 so concurrent
+	// queries see the same database rather than separate empty ones.
+	mem, err := sqlite.Open(ctx, sqlite.Options{FilePath: ":memory:", MaxOpenConns: 4})
+	if err != nil {
+		t.Fatalf("Open :memory: MaxOpenConns=4: %v", err)
+	}
+	defer func() { _ = mem.Close() }()
+
+	if err := mem.ExecScript(ctx, "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)"); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := mem.Exec(ctx, "INSERT INTO kv (k, v) VALUES ('k1', 'v1')"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// INSERT OR ROLLBACK aborts the enclosing transaction; Batch must stop and
+	// return an error rather than committing subsequent ops in a new tx.
+	res, err := mem.Batch(ctx, []storage.BatchOp{
+		{Query: "INSERT OR ROLLBACK INTO kv (k, v) VALUES ('k1', 'dup')"},
+		{Query: "INSERT INTO kv (k, v) VALUES ('k2', 'must_not_commit')"},
+	})
+	if err == nil {
+		t.Fatalf("expected Batch error after INSERT OR ROLLBACK, got res=%#v", res)
+	}
+	var count int
+	if err := mem.QueryRow(ctx, "SELECT COUNT(*) FROM kv WHERE k = 'k2'").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("k2 should not have been committed after aborted batch: count=%d err=%v", count, err)
+	}
+}

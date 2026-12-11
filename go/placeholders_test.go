@@ -120,13 +120,13 @@ func TestToSQLiteSQL(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves $1 inside string literal, backtick identifier, and comments", func(t *testing.T) {
-		in := "SELECT '$1' AS t, `$1` AS c, $1 AS v, json_extract('{\"a\":2}', '$.a') -- $2\n/* $3 */"
+	t.Run("preserves $1 inside string literal, backtick identifier, bracketed identifier, and comments", func(t *testing.T) {
+		in := "SELECT '$1' AS t, `$1` AS c, [$1] AS b, [what?] AS q, $1 AS v, json_extract('{\"a\":2}', '$.a') -- $2\n/* $3 */"
 		q, args, err := storage.ToSQLiteSQL(in, []any{5})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		wantQ := "SELECT '$1' AS t, `$1` AS c, ? AS v, json_extract('{\"a\":2}', '$.a') -- $2\n/* $3 */"
+		wantQ := "SELECT '$1' AS t, `$1` AS c, [$1] AS b, [what?] AS q, ? AS v, json_extract('{\"a\":2}', '$.a') -- $2\n/* $3 */"
 		if q != wantQ {
 			t.Fatalf("query = %q, want %q", q, wantQ)
 		}

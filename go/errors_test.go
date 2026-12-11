@@ -103,4 +103,12 @@ func TestErrorClassification(t *testing.T) {
 	if storage.IsNotFound(nil) || storage.IsNotFound(errors.New("other")) {
 		t.Fatal("unrelated error classified as not found")
 	}
+
+	// Typed DB errors with non-matching codes must NOT fall through to message substring matching.
+	if storage.IsBusyOrLocked(&fakePGError{state: "42601", msg: "database is locked in user text"}) {
+		t.Fatal("typed PG 42601 should not fall through to busy message fallback")
+	}
+	if storage.IsUniqueViolation(&fakeSQLiteError{code: 1, msg: "UNIQUE constraint failed in trigger text"}) {
+		t.Fatal("typed SQLITE_ERROR (1) should not fall through to unique message fallback")
+	}
 }

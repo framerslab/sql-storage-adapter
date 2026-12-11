@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -323,8 +325,121 @@ func TestPostgresExistingDBOwnership(t *testing.T) {
 		t.Fatalf("wrapped Close: %v", err)
 	}
 
-	// Closing the wrapped adapter must NOT close the caller's DB.
+	// Closing the wrapped adapter must NOT close the caller's DB, and the closed
+	// wrapper must reject further queries.
 	if err := primary.Ping(ctx); err != nil {
 		t.Fatalf("primary DB closed unexpectedly after wrapped.Close(): %v", err)
+	}
+	if err := wrapped.Ping(ctx); err == nil {
+		t.Fatal("expected closed ExistingDB wrapper to reject Ping")
+	}
+	var one int
+	if err := wrapped.QueryRow(ctx, "SELECT 1").Scan(&one); err == nil {
+		t.Fatal("expected closed ExistingDB wrapper to reject QueryRow")
+	}
+}
+
+func TestPostgresReservedKeywordAndParallelSegmentOpen(t *testing.T) {
+	ctx := context.Background()
+	u := testURL(t)
+
+	// Reserved SQL keyword accepted by ValidateSegment must open cleanly.
+	kw, err := postgres.Open(ctx, postgres.Options{ConnectionString: u, Segment: "select"})
+	if err != nil {
+		t.Fatalf("Open reserved-keyword segment: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = kw.ExecScript(context.Background(), `DROP SCHEMA IF EXISTS "select" CASCADE`)
+		_ = kw.Close()
+	})
+	var cur string
+	if err := kw.QueryRow(ctx, "SELECT current_schema()").Scan(&cur); err != nil || cur != "select" {
+		t.Fatalf("current_schema = %q err=%v, want select", cur, err)
+	}
+
+	// Parallel first opens against the same missing segment must all succeed.
+	seg := uniqueIdent("seg_race")
+	const parallel = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, parallel)
+	adapters := make([]*postgres.Adapter, parallel)
+	for i := range parallel {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ad, openErr := postgres.Open(ctx, postgres.Options{ConnectionString: u, Segment: seg})
+			if openErr != nil {
+				errs <- openErr
+				return
+			}
+			adapters[idx] = ad
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+
+	t.Cleanup(func() {
+		for _, ad := range adapters {
+			if ad != nil {
+				_ = ad.ExecScript(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS "%s" CASCADE`, seg))
+				_ = ad.Close()
+			}
+		}
+	})
+
+	for openErr := range errs {
+		t.Fatalf("concurrent Open on missing segment failed: %v", openErr)
+	}
+}
+
+func TestPostgresListenHandlerPanicRecoveryAndSelfStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter, err := postgres.Open(ctx, postgres.Options{ConnectionString: testURL(t)})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+
+	channel := uniqueIdent("pg_safe_chan")
+	var calls atomic.Int32
+	stopped := make(chan struct{})
+	var stopFn func() error
+	var stopMu sync.Mutex
+
+	stop, err := adapter.Listen(ctx, channel, func(payload string) {
+		n := calls.Add(1)
+		if n == 1 {
+			panic("simulated handler panic")
+		}
+		// Calling stop() from inside the handler must not deadlock.
+		stopMu.Lock()
+		fn := stopFn
+		stopMu.Unlock()
+		if fn != nil {
+			_ = fn()
+		}
+		close(stopped)
+	})
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	stopMu.Lock()
+	stopFn = stop
+	stopMu.Unlock()
+	defer func() { _ = stop() }()
+
+	if err := adapter.Notify(ctx, channel, "first-panics"); err != nil {
+		t.Fatalf("Notify 1: %v", err)
+	}
+	if err := adapter.Notify(ctx, channel, "second-stops"); err != nil {
+		t.Fatalf("Notify 2: %v", err)
+	}
+
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second notification or self-stop deadlocked")
 	}
 }
