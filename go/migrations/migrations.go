@@ -32,7 +32,11 @@ const (
 	// @framers/sql-storage-adapter.
 	DefaultLockKey int64 = 724313571
 	// DefaultOutsideTransactionMarker marks a migration file whose first line
-	// runs outside a transaction (e.g. CREATE INDEX CONCURRENTLY or VACUUM).
+	// runs outside a transaction (e.g. CREATE INDEX CONCURRENTLY on PostgreSQL
+	// or VACUUM on SQLite). On PostgreSQL, marked files run under a session
+	// advisory lock on one pinned connection. On SQLite, SQLite cannot hold a
+	// SQL transaction across commands such as VACUUM, so multi-process callers
+	// running marked SQLite migrations must serialize externally.
 	DefaultOutsideTransactionMarker = "-- outside transaction"
 
 	unlockTimeout = 5 * time.Second
@@ -41,6 +45,11 @@ const (
 // DefaultNamePattern matches versioned migration filenames such as
 // 001_init.sql or 0001_create_users.sql, capturing the ordering number.
 var DefaultNamePattern = regexp.MustCompile(`^(\d+)_[a-z0-9_]+\.sql$`)
+
+// Int64 returns a pointer to v for use with Options.LockKey (for example,
+// migrations.Int64(0) to select explicit advisory lock key 0 instead of
+// DefaultLockKey).
+func Int64(v int64) *int64 { return &v }
 
 // Migration represents a single versioned SQL migration.
 type Migration struct {
@@ -67,9 +76,10 @@ type Options struct {
 	// ChecksumColumn is the column storing each file's lowercase hex SHA-256.
 	// Default: "checksum".
 	ChecksumColumn string
-	// LockKey is the numeric PostgreSQL advisory lock key. Defaults to
-	// DefaultLockKey (724313571) when 0. Ignored when LockKeyText is non-empty.
-	LockKey int64
+	// LockKey is the numeric PostgreSQL advisory lock key. When nil, defaults
+	// to DefaultLockKey (724313571). Pass Int64(0) to explicitly use lock key 0.
+	// Ignored when LockKeyText is non-empty.
+	LockKey *int64
 	// LockKeyText, when non-empty, hashes the string with PostgreSQL hashtext()
 	// as the advisory lock key instead of using LockKey.
 	LockKeyText string
@@ -155,7 +165,7 @@ func ReadFS(fsys fs.FS, dir string, opts ReadOptions) ([]Migration, error) {
 	}
 	folder := "."
 	if dir != "" {
-		folder = path.Clean(dir)
+		folder = path.Clean(strings.ReplaceAll(dir, "\\", "/"))
 	}
 
 	if opts.Dialect != "" {
@@ -270,9 +280,9 @@ func resolveOptions(adapter storage.Adapter, opts Options) (*resolvedOptions, er
 				arg:        opts.LockKeyText,
 			}
 		} else {
-			key := opts.LockKey
-			if key == 0 {
-				key = DefaultLockKey
+			key := DefaultLockKey
+			if opts.LockKey != nil {
+				key = *opts.LockKey
 			}
 			lock = &lockConfig{
 				xactSQL:    "SELECT pg_advisory_xact_lock($1)",
@@ -395,6 +405,93 @@ func validateLedgerState(state Report, unknownPolicy UnknownPolicy) error {
 	return nil
 }
 
+// leadingTwoKeywords returns the first two uppercase SQL keywords of stmt past
+// leading whitespace and comments (respecting nested block comments on Postgres).
+func leadingTwoKeywords(stmt string, dialect storage.Dialect) (string, string) {
+	n := len(stmt)
+	i := 0
+	skipTrivia := func() {
+		for i < n {
+			c := stmt[i]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' {
+				i++
+				continue
+			}
+			if c == '-' && i+1 < n && stmt[i+1] == '-' {
+				if nl := strings.IndexByte(stmt[i+2:], '\n'); nl >= 0 {
+					i = i + 2 + nl + 1
+					continue
+				}
+				i = n
+				return
+			}
+			if c == '/' && i+1 < n && stmt[i+1] == '*' {
+				i += 2
+				depth := 1
+				for i < n && depth > 0 {
+					if dialect == storage.DialectPostgres && i+1 < n && stmt[i] == '/' && stmt[i+1] == '*' {
+						depth++
+						i += 2
+					} else if i+1 < n && stmt[i] == '*' && stmt[i+1] == '/' {
+						depth--
+						i += 2
+					} else {
+						i++
+					}
+				}
+				continue
+			}
+			break
+		}
+	}
+	readWord := func() string {
+		skipTrivia()
+		start := i
+		for i < n && ((stmt[i] >= 'A' && stmt[i] <= 'Z') || (stmt[i] >= 'a' && stmt[i] <= 'z') || stmt[i] == '_') {
+			i++
+		}
+		return strings.ToUpper(stmt[start:i])
+	}
+	first := readWord()
+	if first == "" {
+		return "", ""
+	}
+	return first, readWord()
+}
+
+// rejectTransactionControlStatements rejects top-level transaction-boundary
+// commands inside a transactional migration script before any SQL runs, so an
+// unmarked migration cannot prematurely commit or end the runner's transaction.
+func rejectTransactionControlStatements(sqlText string, dialect storage.Dialect) error {
+	for _, stmt := range storage.SplitSQLStatements(sqlText, dialect) {
+		first, second := leadingTwoKeywords(stmt, dialect)
+		switch first {
+		case "BEGIN":
+			if second == "ATOMIC" {
+				continue
+			}
+			return fmt.Errorf("contains top-level transaction control (%s); remove explicit transaction statements or mark the file with %s", first, DefaultOutsideTransactionMarker)
+		case "COMMIT", "END":
+			return fmt.Errorf("contains top-level transaction control (%s); remove explicit transaction statements or mark the file with %s", first, DefaultOutsideTransactionMarker)
+		case "ROLLBACK":
+			// ROLLBACK TO [SAVEPOINT] stays inside the current transaction.
+			if second == "TO" {
+				continue
+			}
+			return fmt.Errorf("contains top-level transaction control (%s); remove explicit transaction statements or mark the file with %s", first, DefaultOutsideTransactionMarker)
+		case "START":
+			if second == "TRANSACTION" {
+				return fmt.Errorf("contains top-level transaction control (START TRANSACTION); remove explicit transaction statements or mark the file with %s", DefaultOutsideTransactionMarker)
+			}
+		case "PREPARE":
+			if second == "TRANSACTION" {
+				return fmt.Errorf("contains top-level transaction control (PREPARE TRANSACTION); remove explicit transaction statements or mark the file with %s", DefaultOutsideTransactionMarker)
+			}
+		}
+	}
+	return nil
+}
+
 // Status compares migrations against the ledger without applying any
 // migrations. It creates the ledger table if missing.
 func Status(ctx context.Context, adapter storage.Adapter, list []Migration, opts Options) (Report, error) {
@@ -419,7 +516,8 @@ func Status(ctx context.Context, adapter storage.Adapter, list []Migration, opts
 // its own locked transaction (pg_advisory_xact_lock on PostgreSQL, WithWriteTx
 // on SQLite) unless its trimmed first line equals OutsideTransactionMarker, in
 // which case it runs outside a transaction (holding a session advisory lock on
-// a pinned connection on PostgreSQL).
+// a pinned connection on PostgreSQL; on SQLite, callers running multiple OS
+// processes must serialize outside-transaction migrations externally).
 //
 // Run refuses to start if any already-applied migration's checksum changed, or
 // if unknown rows exist in the ledger when UnknownPolicy is UnknownRefuse, and
@@ -464,6 +562,9 @@ func Run(ctx context.Context, adapter storage.Adapter, list []Migration, opts Op
 		if isOutsideTransaction(m.SQL, r.marker) {
 			applied, applyErr = applyOutside(ctx, adapter, r, hashed, m)
 		} else {
+			if txCtrlErr := rejectTransactionControlStatements(m.SQL, r.dialect); txCtrlErr != nil {
+				return report, fmt.Errorf("migration %s failed: %w", m.Name, txCtrlErr)
+			}
 			applied, applyErr = applyInside(ctx, adapter, r, hashed, m)
 		}
 		if applyErr != nil {
@@ -505,8 +606,14 @@ func checkUnderLock(ctx context.Context, exec storage.Executor, r *resolvedOptio
 }
 
 func recordMigration(ctx context.Context, exec storage.Executor, r *resolvedOptions, m migrationWithChecksum) error {
-	_, err := exec.Exec(ctx, fmt.Sprintf("INSERT INTO %s (name, %s) VALUES (?, ?)", r.table, r.checksumColumn), m.Name, m.checksum)
-	return err
+	res, err := exec.Exec(ctx, fmt.Sprintf("INSERT INTO %s (name, %s) VALUES (?, ?)", r.table, r.checksumColumn), m.Name, m.checksum)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected != 1 {
+		return fmt.Errorf("ledger insert into %s for %q affected %d rows (expected 1)", r.table, m.Name, res.RowsAffected)
+	}
+	return nil
 }
 
 func applyInside(ctx context.Context, adapter storage.Adapter, r *resolvedOptions, all []migrationWithChecksum, m migrationWithChecksum) (bool, error) {
@@ -539,7 +646,7 @@ func applyOutside(ctx context.Context, adapter storage.Adapter, r *resolvedOptio
 			return false, err
 		}
 		if err := recordMigration(ctx, exec, r, m); err != nil {
-			return false, err
+			return false, fmt.Errorf("script executed outside transaction, but recording ledger row failed: %w", err)
 		}
 		return true, nil
 	}
@@ -571,6 +678,8 @@ func applyOutside(ctx context.Context, adapter storage.Adapter, r *resolvedOptio
 				}
 				if uErr != nil {
 					retErr = errors.Join(retErr, fmt.Errorf("release session advisory lock: %w", uErr))
+				} else {
+					retErr = errors.Join(retErr, errors.New("release session advisory lock: pg_advisory_unlock returned false"))
 				}
 			}
 		}()
@@ -596,16 +705,24 @@ func isDuplicateColumnError(err error, dialect storage.Dialect) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "duplicate column name")
 }
 
+func validatePostgresIdentLength(what, ident string) error {
+	if len(ident) > storage.MaxSegmentLength {
+		return fmt.Errorf("migrations: PostgreSQL %s %q exceeds %d bytes (NAMEDATALEN - 1)", what, ident, storage.MaxSegmentLength)
+	}
+	return nil
+}
+
 // EnsureColumnExists adds column with definition to table when it does not
 // already exist, returning true when this call added the column and false when
 // it already existed (including when another concurrent caller added it first).
-// On PostgreSQL, table may be schema-qualified ("app.notes").
-func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, column, definition string) (bool, error) {
+// Works on any storage.Executor (Adapter, Conn, or Tx). On PostgreSQL, table
+// may be schema-qualified ("app.notes").
+func EnsureColumnExists(ctx context.Context, exec storage.Executor, table, column, definition string) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if adapter == nil {
-		return false, errors.New("migrations: adapter is nil")
+	if exec == nil {
+		return false, errors.New("migrations: executor is nil")
 	}
 	if err := storage.ValidateIdentifier(column); err != nil {
 		return false, fmt.Errorf("migrations: column: %w", err)
@@ -614,13 +731,25 @@ func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, col
 		return false, errors.New("migrations: column definition is required")
 	}
 
-	if adapter.Dialect() == storage.DialectPostgres {
+	if exec.Dialect() == storage.DialectPostgres {
 		schema, name, err := storage.SplitQualifiedIdentifier(table)
 		if err != nil {
 			return false, fmt.Errorf("migrations: table: %w", err)
 		}
+		if schema != "" {
+			if err := validatePostgresIdentLength("schema", schema); err != nil {
+				return false, err
+			}
+		}
+		if err := validatePostgresIdentLength("table", name); err != nil {
+			return false, err
+		}
+		if err := validatePostgresIdentLength("column", column); err != nil {
+			return false, err
+		}
+
 		var found int
-		err = adapter.QueryRow(
+		err = exec.QueryRow(
 			ctx,
 			`SELECT 1 FROM information_schema.columns
 			 WHERE table_schema = COALESCE(NULLIF($1, ''), current_schema())
@@ -639,7 +768,7 @@ func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, col
 		if schema != "" {
 			tableRef = schema + "." + name
 		}
-		if _, err := adapter.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableRef, column, definition)); err != nil {
+		if _, err := exec.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableRef, column, definition)); err != nil {
 			if isDuplicateColumnError(err, storage.DialectPostgres) {
 				return false, nil
 			}
@@ -651,7 +780,7 @@ func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, col
 	if err := storage.ValidateIdentifier(table); err != nil {
 		return false, fmt.Errorf("migrations: table: %w", err)
 	}
-	rows, err := adapter.Query(ctx, "SELECT name FROM pragma_table_info(?)", table)
+	rows, err := exec.Query(ctx, "SELECT name FROM pragma_table_info(?)", table)
 	if err != nil {
 		return false, err
 	}
@@ -676,7 +805,7 @@ func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, col
 	if exists {
 		return false, nil
 	}
-	if _, err := adapter.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+	if _, err := exec.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
 		if isDuplicateColumnError(err, storage.DialectSQLite) {
 			return false, nil
 		}
@@ -686,23 +815,33 @@ func EnsureColumnExists(ctx context.Context, adapter storage.Adapter, table, col
 }
 
 // TableOrViewExists reports whether a table or view named name exists.
-// On PostgreSQL, name may be schema-qualified ("app.notes"); unqualified names
-// are checked against current_schema().
-func TableOrViewExists(ctx context.Context, adapter storage.Adapter, name string) (bool, error) {
+// Works on any storage.Executor (Adapter, Conn, or Tx). On PostgreSQL, name
+// may be schema-qualified ("app.notes"); unqualified names are checked against
+// current_schema().
+func TableOrViewExists(ctx context.Context, exec storage.Executor, name string) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if adapter == nil {
-		return false, errors.New("migrations: adapter is nil")
+	if exec == nil {
+		return false, errors.New("migrations: executor is nil")
 	}
 
-	if adapter.Dialect() == storage.DialectPostgres {
+	if exec.Dialect() == storage.DialectPostgres {
 		schema, ident, err := storage.SplitQualifiedIdentifier(name)
 		if err != nil {
 			return false, fmt.Errorf("migrations: table or view name: %w", err)
 		}
+		if schema != "" {
+			if err := validatePostgresIdentLength("schema", schema); err != nil {
+				return false, err
+			}
+		}
+		if err := validatePostgresIdentLength("table or view", ident); err != nil {
+			return false, err
+		}
+
 		var found int
-		err = adapter.QueryRow(
+		err = exec.QueryRow(
 			ctx,
 			`SELECT 1 FROM information_schema.tables
 			 WHERE table_schema = COALESCE(NULLIF($1, ''), current_schema())
@@ -724,7 +863,7 @@ func TableOrViewExists(ctx context.Context, adapter storage.Adapter, name string
 		return false, fmt.Errorf("migrations: table or view name: %w", err)
 	}
 	var found int
-	err := adapter.QueryRow(
+	err := exec.QueryRow(
 		ctx,
 		"SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND lower(name) = lower(?) LIMIT 1",
 		name,

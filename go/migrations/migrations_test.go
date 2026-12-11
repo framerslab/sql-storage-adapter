@@ -62,6 +62,12 @@ func TestReadFSAndReadDir(t *testing.T) {
 		if len(sqList) != 1 || sqList[0].Name != "001_shared.sql" {
 			t.Fatalf("sqList = %#v, want [001_shared.sql]", sqList)
 		}
+
+		// Backslash directory paths are normalized cleanly for fs.FS.
+		winList, err := migrations.ReadFS(fsys, `sql\postgres`, migrations.ReadOptions{})
+		if err != nil || len(winList) != 1 || winList[0].Name != "001_pg.sql" {
+			t.Fatalf("ReadFS backslash dir = %#v, err=%v", winList, err)
+		}
 	})
 
 	t.Run("rejects bad filenames and duplicate numbers", func(t *testing.T) {
@@ -214,6 +220,18 @@ func runAdapterMigrationSuite(t *testing.T, openAdapter func(t *testing.T) stora
 		t.Fatalf("failing migration was not rolled back: count=%d err=%v", rolledBackCount, err)
 	}
 
+	// Unmarked migration with top-level COMMIT must be rejected before running any SQL.
+	txCtrl := migrations.Migration{
+		Name: "005_tx_ctrl.sql",
+		SQL:  fmt.Sprintf("INSERT INTO %s (id, body) VALUES (8, 'must_not_run');\nCOMMIT;", notes),
+	}
+	if _, err := migrations.Run(ctx, db, []migrations.Migration{list[0], list[1], m3, txCtrl}, migrations.Options{Table: ledger}); err == nil || !strings.Contains(err.Error(), "transaction control") {
+		t.Fatalf("expected unmarked COMMIT migration to be rejected, got: %v", err)
+	}
+	if err := db.QueryRow(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE id = 8", notes)).Scan(&rolledBackCount); err != nil || rolledBackCount != 0 {
+		t.Fatalf("rejected COMMIT migration should not have executed: count=%d err=%v", rolledBackCount, err)
+	}
+
 	// Outside-transaction marker (-- outside transaction)
 	outsideSQL := "-- outside transaction\nVACUUM;"
 	if db.Dialect() == storage.DialectPostgres {
@@ -288,6 +306,66 @@ func runAdapterMigrationSuite(t *testing.T, openAdapter func(t *testing.T) stora
 	}
 	if ok, err := migrations.TableOrViewExists(ctx, db, "definitely_missing_"+suffix); err != nil || ok {
 		t.Fatalf("TableOrViewExists(missing): ok=%v err=%v", ok, err)
+	}
+
+	// EnsureColumnExists and TableOrViewExists work on storage.Tx (storage.Executor).
+	if err := db.Transaction(ctx, nil, func(tx storage.Tx) error {
+		ok, err := migrations.TableOrViewExists(ctx, tx, notes)
+		if err != nil || !ok {
+			return fmt.Errorf("TableOrViewExists in tx: ok=%v err=%v", ok, err)
+		}
+		added, err := migrations.EnsureColumnExists(ctx, tx, notes, "in_tx_col", "TEXT NOT NULL DEFAULT ''")
+		if err != nil || !added {
+			return fmt.Errorf("EnsureColumnExists in tx: added=%v err=%v", added, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("helpers inside tx: %v", err)
+	}
+
+	// PostgreSQL rejects >63-byte column identifiers before querying information_schema.
+	if db.Dialect() == storage.DialectPostgres {
+		longCol := strings.Repeat("a", 64)
+		if _, err := migrations.EnsureColumnExists(ctx, db, notes, longCol, "TEXT"); err == nil {
+			t.Fatal("expected EnsureColumnExists to reject 64-byte Postgres column name")
+		}
+		// Explicit LockKey: Int64(0) runs cleanly on PostgreSQL.
+		zeroLedger := "ledger_zero_" + suffix
+		t.Cleanup(func() {
+			_ = db.ExecScript(context.Background(), "DROP TABLE IF EXISTS "+zeroLedger)
+		})
+		zeroRep, err := migrations.Run(ctx, db, []migrations.Migration{{Name: "001_zero.sql", SQL: "SELECT 1;"}}, migrations.Options{
+			Table:   zeroLedger,
+			LockKey: migrations.Int64(0),
+		})
+		if err != nil || !reflect.DeepEqual(zeroRep.Applied, []string{"001_zero.sql"}) {
+			t.Fatalf("Run with LockKey=Int64(0): rep=%#v err=%v", zeroRep, err)
+		}
+	}
+
+	// SQLite: BEFORE INSERT RAISE(IGNORE) suppressing ledger row insert must fail Run and roll back.
+	if db.Dialect() == storage.DialectSQLite {
+		trigLedger := "ledger_trig_" + suffix
+		trigTable := "trig_tbl_" + suffix
+		if _, err := migrations.Status(ctx, db, nil, migrations.Options{Table: trigLedger}); err != nil {
+			t.Fatalf("init trig ledger: %v", err)
+		}
+		if err := db.ExecScript(ctx, fmt.Sprintf(`
+			CREATE TRIGGER suppress_%s BEFORE INSERT ON %s
+			WHEN NEW.name = '001_suppressed.sql'
+			BEGIN SELECT RAISE(IGNORE); END;
+		`, suffix, trigLedger)); err != nil {
+			t.Fatalf("create trigger: %v", err)
+		}
+		_, err := migrations.Run(ctx, db, []migrations.Migration{
+			{Name: "001_suppressed.sql", SQL: fmt.Sprintf("CREATE TABLE %s (id INTEGER PRIMARY KEY);", trigTable)},
+		}, migrations.Options{Table: trigLedger})
+		if err == nil || !strings.Contains(err.Error(), "affected 0 rows") {
+			t.Fatalf("expected ledger insert 0 rows error, got: %v", err)
+		}
+		if ok, err := migrations.TableOrViewExists(ctx, db, trigTable); err != nil || ok {
+			t.Fatalf("suppressed migration should have rolled back %s: ok=%v err=%v", trigTable, ok, err)
+		}
 	}
 }
 

@@ -337,11 +337,38 @@ func TestPostgresExistingDBOwnership(t *testing.T) {
 	if err := wrapped.QueryRow(ctx, "SELECT 1").Scan(&one); err == nil {
 		t.Fatal("expected closed ExistingDB wrapper to reject QueryRow")
 	}
+
+	// Nil adapter QueryRow returns error without panicking.
+	var nilAdapter *postgres.Adapter
+	if err := nilAdapter.QueryRow(ctx, "SELECT 1").Scan(&one); err == nil {
+		t.Fatal("expected nil Adapter.QueryRow to return an error")
+	}
+
+	// Multi-statement ExecScript runs on one pinned session so TEMP tables persist across statements.
+	tempScript := "CREATE TEMP TABLE pg_script_tmp (id INTEGER); INSERT INTO pg_script_tmp (id) VALUES (1); DROP TABLE pg_script_tmp;"
+	if err := primary.ExecScript(ctx, tempScript); err != nil {
+		t.Fatalf("ExecScript with TEMP table across statements failed: %v", err)
+	}
 }
 
 func TestPostgresReservedKeywordAndParallelSegmentOpen(t *testing.T) {
 	ctx := context.Background()
 	u := testURL(t)
+
+	// Reject Segment combined with connection string carrying startup options=.
+	sep := "?"
+	for i := 0; i < len(u); i++ {
+		if u[i] == '?' {
+			sep = "&"
+			break
+		}
+	}
+	if _, err := postgres.Open(ctx, postgres.Options{
+		ConnectionString: u + sep + "options=-csearch_path=public",
+		Segment:          "app",
+	}); err == nil {
+		t.Fatal("expected Open to reject Segment combined with options= startup parameter")
+	}
 
 	// Reserved SQL keyword accepted by ValidateSegment must open cleanly.
 	kw, err := postgres.Open(ctx, postgres.Options{ConnectionString: u, Segment: "select"})
@@ -441,5 +468,9 @@ func TestPostgresListenHandlerPanicRecoveryAndSelfStop(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for second notification or self-stop deadlocked")
+	}
+
+	if err := stop(); err == nil {
+		t.Fatal("expected stop() to report recovered handler panic error")
 	}
 }

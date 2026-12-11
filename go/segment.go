@@ -47,7 +47,17 @@ func SegmentName(name, segment string) (string, error) {
 // NamesInMemoryDatabase reports whether filePath refers to an in-memory SQLite
 // database that has no backing file.
 func NamesInMemoryDatabase(filePath string) bool {
-	return filePath == "" || filePath == ":memory:" || strings.HasPrefix(filePath, "file::memory:")
+	if filePath == "" || filePath == ":memory:" {
+		return true
+	}
+	if !strings.HasPrefix(filePath, "file:") {
+		return false
+	}
+	rest := filePath[len("file:"):]
+	if idx := strings.IndexAny(rest, "?#"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	return rest == ":memory:"
 }
 
 // SegmentFilePath inserts "-<segment>" between the file name and its extension

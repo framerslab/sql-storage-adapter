@@ -11,6 +11,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -28,7 +29,8 @@ type Options struct {
 	ConnectionString string
 	// Segment isolates tables in a dedicated PostgreSQL schema, creating it if
 	// missing and setting search_path to "<segment>", public on every connection.
-	// Cannot be combined with ExistingDB.
+	// Cannot be combined with ExistingDB or a connection string that specifies
+	// its own startup options parameter.
 	Segment string
 	// MaxConns sets pgxpool maximum connections when positive.
 	MaxConns int32
@@ -78,7 +80,10 @@ var (
 	_ storage.Tx      = (*pgTx)(nil)
 )
 
-var errClosed = errors.New("postgres: adapter is closed")
+var (
+	errClosed           = errors.New("postgres: adapter is closed")
+	startupOptionsParam = regexp.MustCompile(`(?i)(?:^|[?&\s])options=`)
+)
 
 const (
 	batchSavepointName     = "storage_adapter_batch"
@@ -87,10 +92,6 @@ const (
 	listenMaxBackoff       = 30 * time.Second
 	listenPayloadQueueSize = 16
 )
-
-type errValuer struct{ err error }
-
-func (e errValuer) Value() (driver.Value, error) { return nil, e.err }
 
 type savepointCleanupError struct {
 	opErr      error
@@ -154,6 +155,9 @@ func Open(ctx context.Context, opts Options) (*Adapter, error) {
 		if _, err := storage.ValidateSegment(opts.Segment); err != nil {
 			return nil, fmt.Errorf("postgres: %w", err)
 		}
+		if startupOptionsParam.MatchString(opts.ConnectionString) {
+			return nil, errors.New("postgres: Segment cannot be combined with a connection string that sets its own options startup parameter")
+		}
 	}
 
 	cfg, err := pgxpool.ParseConfig(opts.ConnectionString)
@@ -173,6 +177,9 @@ func Open(ctx context.Context, opts Options) (*Adapter, error) {
 		cfg.MaxConnIdleTime = opts.MaxConnIdleTime
 	}
 	if opts.Segment != "" {
+		if cfg.ConnConfig.RuntimeParams != nil && cfg.ConnConfig.RuntimeParams["options"] != "" {
+			return nil, errors.New("postgres: Segment cannot be combined with a connection string that sets its own options startup parameter")
+		}
 		if cfg.ConnConfig.RuntimeParams == nil {
 			cfg.ConnConfig.RuntimeParams = make(map[string]string)
 		}
@@ -353,8 +360,10 @@ func (a *Adapter) Exec(ctx context.Context, query string, args ...any) (storage.
 	return storage.ResultFromSQL(raw), nil
 }
 
-// ExecScript splits script using PostgreSQL lexical rules and executes each
-// statement in order.
+// ExecScript splits script using PostgreSQL lexical rules and executes all
+// statements in order on one pinned PostgreSQL session (without opening an
+// explicit transaction, so both temporary tables and statements such as
+// CREATE INDEX CONCURRENTLY work cleanly).
 func (a *Adapter) ExecScript(ctx context.Context, script string) error {
 	if a.isClosed() {
 		return errClosed
@@ -362,12 +371,22 @@ func (a *Adapter) ExecScript(ctx context.Context, script string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	for _, stmt := range storage.SplitSQLStatements(script, storage.DialectPostgres) {
-		if _, err := a.db.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
+	stmts := storage.SplitSQLStatements(script, storage.DialectPostgres)
+	if len(stmts) == 0 {
+		return nil
 	}
-	return nil
+	if len(stmts) == 1 {
+		_, err := a.db.ExecContext(ctx, stmts[0])
+		return err
+	}
+	return a.WithConnection(ctx, func(conn storage.Conn) error {
+		for _, stmt := range stmts {
+			if _, err := conn.Exec(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Query executes a query returning rows, translating ? placeholders to $n.
@@ -384,11 +403,11 @@ func (a *Adapter) Query(ctx context.Context, query string, args ...any) (*sql.Ro
 
 // QueryRow executes a query returning at most one row, translating ? placeholders to $n.
 func (a *Adapter) QueryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	if a.isClosed() {
+		return storage.ErrorRow(errClosed)
+	}
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if a.isClosed() {
-		return a.db.QueryRowContext(ctx, "SELECT $1", errValuer{err: errClosed})
 	}
 	q := storage.ToPostgresSQL(query, len(args))
 	return a.db.QueryRowContext(ctx, q, args...)
@@ -509,6 +528,7 @@ func (a *Adapter) Notify(ctx context.Context, channel, payload string) error {
 // process. Calling stop() or Adapter.Close() from inside handler does not
 // deadlock. Transient connection drops reconnect automatically with capped
 // exponential backoff (1s -> 30s) until stop(), ctx cancellation, or Close().
+// Calling stop() returns any recovered handler panic error or nil on clean shutdown.
 func (a *Adapter) Listen(ctx context.Context, channel string, handler func(payload string)) (func() error, error) {
 	if a.isClosed() {
 		return nil, errClosed
@@ -558,12 +578,25 @@ func (a *Adapter) Listen(ctx context.Context, channel string, handler func(paylo
 	a.listeners[id] = entry
 	a.mu.Unlock()
 
+	var (
+		errMu      sync.Mutex
+		handlerErr error
+	)
+
 	// Dedicated sequential dispatcher goroutine isolates handler panics and
 	// prevents deadlocks if handler invokes stop() or Adapter.Close().
 	go func() {
 		for payload := range payloadCh {
 			func() {
-				defer func() { _ = recover() }()
+				defer func() {
+					if r := recover(); r != nil {
+						errMu.Lock()
+						if handlerErr == nil {
+							handlerErr = fmt.Errorf("postgres: listen handler panic on channel %q: %v", channel, r)
+						}
+						errMu.Unlock()
+					}
+				}()
 				handler(payload)
 			}()
 		}
@@ -574,6 +607,7 @@ func (a *Adapter) Listen(ctx context.Context, channel string, handler func(paylo
 	go func() {
 		activeConn := conn
 		defer func() {
+			cancel()
 			a.mu.Lock()
 			delete(a.listeners, id)
 			a.mu.Unlock()
@@ -633,21 +667,26 @@ func (a *Adapter) Listen(ctx context.Context, channel string, handler func(paylo
 				if listenCtx.Err() != nil {
 					return
 				}
-				backoff *= 2
-				if backoff > listenMaxBackoff {
+				if backoff > listenMaxBackoff/2 {
 					backoff = listenMaxBackoff
+				} else {
+					backoff *= 2
 				}
 			}
 		}
 	}()
 
 	var stopOnce sync.Once
+	var stopErr error
 	stop := func() error {
 		stopOnce.Do(func() {
 			cancel()
 			<-connDone
+			errMu.Lock()
+			stopErr = handlerErr
+			errMu.Unlock()
 		})
-		return nil
+		return stopErr
 	}
 	return stop, nil
 }
@@ -817,7 +856,7 @@ func (t *pgTx) QueryRow(ctx context.Context, query string, args ...any) *sql.Row
 	return t.tx.QueryRowContext(ctx, q, args...)
 }
 
-func (t *pgTx) Savepoint(ctx context.Context, name string, fn func(tx storage.Tx) error) error {
+func (t *pgTx) Savepoint(ctx context.Context, name string, fn func(tx storage.Tx) error) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -831,23 +870,28 @@ func (t *pgTx) Savepoint(ctx context.Context, name string, fn func(tx storage.Tx
 	defer func() {
 		if !released {
 			rbCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-			_, _ = t.tx.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+name)
-			_, _ = t.tx.ExecContext(rbCtx, "RELEASE SAVEPOINT "+name)
+			_, rbErr := t.tx.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+name)
+			var relErr error
+			if rbErr == nil {
+				_, relErr = t.tx.ExecContext(rbCtx, "RELEASE SAVEPOINT "+name)
+			}
 			cancel()
+			if rbErr != nil || relErr != nil {
+				cleanupErr := errors.Join(rbErr, relErr)
+				if retErr != nil {
+					retErr = &savepointCleanupError{opErr: retErr, cleanupErr: cleanupErr}
+				} else {
+					retErr = &savepointCleanupError{opErr: errors.New("savepoint aborted"), cleanupErr: cleanupErr}
+				}
+			}
 		}
 	}()
 	if err := fn(t); err != nil {
-		rbCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		_, rbErr := t.tx.ExecContext(rbCtx, "ROLLBACK TO SAVEPOINT "+name)
-		_, relErr := t.tx.ExecContext(rbCtx, "RELEASE SAVEPOINT "+name)
-		cancel()
-		released = true
-		if rbErr != nil || relErr != nil {
-			return &savepointCleanupError{opErr: err, cleanupErr: errors.Join(rbErr, relErr)}
-		}
-		return err
+		retErr = err
+		return retErr
 	}
 	if _, err := t.tx.ExecContext(ctx, "RELEASE SAVEPOINT "+name); err != nil {
+		released = true
 		return fmt.Errorf("postgres: release savepoint %s: %w", name, err)
 	}
 	released = true

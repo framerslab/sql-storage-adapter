@@ -409,9 +409,10 @@ func TestReadOnlyEnforcedOverWritableURIAndPreservesQueryOnly(t *testing.T) {
 	}
 	_ = rw.Close()
 
-	// Even when the file: URI explicitly asks for mode=rwc and query_only(OFF),
-	// ReadOnly: true must enforce read-only access.
-	uri := "file:" + filepath.ToSlash(dbPath) + "?mode=rwc&_pragma=query_only(OFF)"
+	// Even when the file: URI explicitly asks for mode=rwc, query_only(OFF),
+	// and carries a #fragment, ReadOnly: true must enforce read-only access and
+	// preserve the URI cleanly.
+	uri := "file:" + filepath.ToSlash(dbPath) + "?mode=rwc&_pragma=query_only(OFF)#section"
 	ro, err := sqlite.Open(ctx, sqlite.Options{FilePath: uri, ReadOnly: true})
 	if err != nil {
 		t.Fatalf("Open ro URI: %v", err)
@@ -420,6 +421,25 @@ func TestReadOnlyEnforcedOverWritableURIAndPreservesQueryOnly(t *testing.T) {
 
 	if _, err := ro.Exec(ctx, "INSERT INTO notes (id, body) VALUES (1, 'nope')"); err == nil {
 		t.Fatal("expected ReadOnly: true to reject writes despite writable file URI params")
+	}
+
+	// Opening a writable file inside a nested non-existent parent directory must
+	// create parent directories automatically.
+	nestedPath := filepath.Join(t.TempDir(), "nested", "deep", "auto.sqlite3")
+	nested, err := sqlite.Open(ctx, sqlite.Options{FilePath: nestedPath})
+	if err != nil {
+		t.Fatalf("Open nested non-existent directory: %v", err)
+	}
+	_ = nested.Close()
+	if _, err := os.Stat(nestedPath); err != nil {
+		t.Fatalf("expected nested DB file at %s: %v", nestedPath, err)
+	}
+
+	// Calling QueryRow on a nil Adapter must return a Row carrying an error without panicking.
+	var nilAdapter *sqlite.Adapter
+	var dummy int
+	if err := nilAdapter.QueryRow(ctx, "SELECT 1").Scan(&dummy); err == nil {
+		t.Fatal("expected nil Adapter.QueryRow to return an error")
 	}
 
 	// On a writable adapter, a read-only transaction must neither commit writes

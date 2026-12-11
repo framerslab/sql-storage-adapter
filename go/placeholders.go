@@ -26,7 +26,7 @@ var (
 )
 
 func isIdentStartByte(ch byte) bool {
-	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_'
+	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' || ch >= 0x80
 }
 
 func isIdentPartByte(ch byte) bool {

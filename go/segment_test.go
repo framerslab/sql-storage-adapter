@@ -53,6 +53,8 @@ func TestSegmentFilePath(t *testing.T) {
 		{"file:app.db?cache=shared", "agentos", "file:app-agentos.db?cache=shared"},
 		{":memory:", "agentos", ":memory:"},
 		{"file::memory:?cache=shared", "agentos", "file::memory:?cache=shared"},
+		{"file::memory:#frag", "agentos", "file::memory:#frag"},
+		{"file::memory:backup.db", "agentos", "file::memory:backup-agentos.db"},
 		{"", "agentos", ""},
 		{"/data/app.sqlite3", "", "/data/app.sqlite3"},
 	}
@@ -73,10 +75,16 @@ func TestSegmentFilePath(t *testing.T) {
 }
 
 func TestNamesInMemoryDatabase(t *testing.T) {
-	if !storage.NamesInMemoryDatabase("") || !storage.NamesInMemoryDatabase(":memory:") || !storage.NamesInMemoryDatabase("file::memory:?cache=shared") {
+	if !storage.NamesInMemoryDatabase("") ||
+		!storage.NamesInMemoryDatabase(":memory:") ||
+		!storage.NamesInMemoryDatabase("file::memory:") ||
+		!storage.NamesInMemoryDatabase("file::memory:?cache=shared") ||
+		!storage.NamesInMemoryDatabase("file::memory:#frag") {
 		t.Fatal("expected in-memory paths to return true")
 	}
-	if storage.NamesInMemoryDatabase("/tmp/test.db") || storage.NamesInMemoryDatabase("file:test.db?mode=ro") {
+	if storage.NamesInMemoryDatabase("/tmp/test.db") ||
+		storage.NamesInMemoryDatabase("file:test.db?mode=ro") ||
+		storage.NamesInMemoryDatabase("file::memory:backup.db") {
 		t.Fatal("expected file paths to return false")
 	}
 }

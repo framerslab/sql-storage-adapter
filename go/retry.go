@@ -19,7 +19,8 @@ func jitteredBackoff(base time.Duration) time.Duration {
 
 // WithRetry executes op, retrying with capped jittered exponential backoff
 // whenever shouldRetry(err) returns true, until op succeeds, MaxElapsed is
-// reached, or ctx is canceled.
+// exhausted, or ctx is canceled. When the remaining budget clamps a wait, one
+// final attempt still executes after the wait.
 func WithRetry(ctx context.Context, cfg WriteTxRetryConfig, shouldRetry func(error) bool, op func() error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -75,13 +76,10 @@ func WithRetry(ctx context.Context, cfg WriteTxRetryConfig, shouldRetry func(err
 		case <-timer.C:
 		}
 
-		if time.Since(start) >= maxElapsed {
-			return err
-		}
-
-		backoff *= 2
-		if backoff > maxBackoff {
+		if backoff > maxBackoff/2 {
 			backoff = maxBackoff
+		} else {
+			backoff *= 2
 		}
 	}
 }

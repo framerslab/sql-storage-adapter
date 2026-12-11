@@ -97,3 +97,27 @@ func TestWithRetryRespectsContextCancellation(t *testing.T) {
 		t.Fatalf("WithRetry did not stop promptly on context deadline: %v", time.Since(start))
 	}
 }
+
+func TestWithRetryMakesFinalAttemptAfterClampedSleep(t *testing.T) {
+	attempts := 0
+	transient := errors.New("database is locked")
+	cfg := storage.WriteTxRetryConfig{
+		InitialBackoff: 100 * time.Millisecond,
+		MaxBackoff:     200 * time.Millisecond,
+		MaxElapsed:     30 * time.Millisecond,
+	}
+
+	err := storage.WithRetry(context.Background(), cfg, storage.IsBusyOrLocked, func() error {
+		attempts++
+		if attempts == 1 {
+			return transient
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected final attempt after clamped sleep to succeed, got %v (attempts=%d)", err, attempts)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+}

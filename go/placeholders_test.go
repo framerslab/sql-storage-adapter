@@ -83,9 +83,9 @@ func TestToPostgresSQL(t *testing.T) {
 		},
 		{
 			name:     "identifier containing $1 does not suppress ? rewriting",
-			query:    `SELECT price$1 FROM items WHERE id = ?`,
+			query:    `SELECT price$1, café$1 FROM items WHERE id = ?`,
 			argCount: 1,
-			want:     `SELECT price$1 FROM items WHERE id = $1`,
+			want:     `SELECT price$1, café$1 FROM items WHERE id = $1`,
 		},
 		{
 			name:     "no question marks fast path",
@@ -135,8 +135,8 @@ func TestToSQLiteSQL(t *testing.T) {
 		}
 	})
 
-	t.Run("passes through statements without $n placeholders", func(t *testing.T) {
-		in := "SELECT * FROM items WHERE id = ? AND price$1 > 0"
+	t.Run("passes through statements without $n placeholders including UTF-8 identifiers", func(t *testing.T) {
+		in := "SELECT café$1 FROM items WHERE id = ? AND price$1 > 0"
 		q, args, err := storage.ToSQLiteSQL(in, []any{42})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)

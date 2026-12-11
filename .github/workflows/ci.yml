@@ -398,6 +398,7 @@ jobs:
         run: npx vitest run --config vitest.browser.config.ts
 
   go:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
