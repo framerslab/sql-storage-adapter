@@ -381,7 +381,7 @@ import { PostgresAdapter } from '@framers/sql-storage-adapter';
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
 const db = new PostgresAdapter({ pool, onError: (error) => console.warn('idle connection failed', error) });
 
-await db.close(); // leaves the pool open; pool.end() is yours
+await db.close(); // leaves the pool open; you call pool.end()
 ```
 
 - `close()` leaves a pool of yours open. Pass `ownsPool: true` when the adapter is the pool's one holder and closing the adapter is how the pool ends: `close()` then ends it once, however often it is called. `open()` after `close()` takes the pool up again, unless it has ended.
