@@ -374,7 +374,7 @@ jobs:
       - name: Install dependencies
         run: npm install
       - name: Run migration specs on PostgreSQL 18
-        run: npx vitest run tests/migrateAdapter.engines.spec.ts
+        run: npx vitest run tests/migrateAdapter.engines.spec.ts tests/schemaMigrations.spec.ts
 
   # The IndexedDB adapter's cross-tab coordination and durability, and the
   # key-value module, on the browsers' own IndexedDB, Web Locks and structured
