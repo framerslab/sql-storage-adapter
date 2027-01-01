@@ -78,6 +78,53 @@ const DEFAULT_LOCK_KEY = 724313571;
 const DEFAULT_MARKER = '-- outside transaction';
 const DEFAULT_NAME = /^(\d+)_[a-z0-9_]+\.sql$/;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/;
+const MAX_CAUSE_DEPTH = 10;
+const SQLITE_READONLY_MESSAGE = /\battempt to write a readonly database\b/i;
+
+/**
+ * Error code carried by {@link SchemaMigrationPermissionError} when the
+ * database login lacks the privilege to create the ledger or apply a pending
+ * migration.
+ */
+export const SCHEMA_MIGRATION_INSUFFICIENT_PRIVILEGE = 'SCHEMA_MIGRATION_INSUFFICIENT_PRIVILEGE' as const;
+
+/**
+ * Thrown by {@link runSchemaMigrations} when the database login lacks the
+ * privilege to create a missing ledger table or to apply a pending migration
+ * (for example, PostgreSQL SQLSTATE `42501` or SQLite `SQLITE_READONLY`).
+ */
+export class SchemaMigrationPermissionError extends Error {
+  readonly code = SCHEMA_MIGRATION_INSUFFICIENT_PRIVILEGE;
+  readonly cause?: unknown;
+
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = 'SchemaMigrationPermissionError';
+    if (cause !== undefined) {
+      Object.defineProperty(this, 'cause', {
+        value: cause,
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+    }
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+const isInsufficientPrivilege = (error: unknown): boolean => {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== null && typeof current === 'object' && !seen.has(current) && seen.size < MAX_CAUSE_DEPTH) {
+    seen.add(current);
+    const { code, message } = current as { code?: unknown; message?: unknown };
+    if (code === '42501' || code === '25006') return true;
+    if (typeof code === 'string' && (code === 'SQLITE_READONLY' || code.startsWith('SQLITE_READONLY_'))) return true;
+    if (typeof message === 'string' && SQLITE_READONLY_MESSAGE.test(message)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+};
 
 /** The SHA-256 of `text` (its UTF-8 bytes) in hex, through Web Crypto, else node:crypto. */
 const sha256Hex = async (text: string): Promise<string> => {
@@ -134,6 +181,8 @@ export async function readSchemaMigrations(dir: string, options: ReadSchemaMigra
 
 interface Resolved {
   table: string;
+  tableSchema: string | null;
+  tableName: string;
   checksumColumn: string;
   lock: { sql: string; session: string; unlock: string; params: unknown[] } | null;
   unknown: 'refuse' | 'ignore';
@@ -143,6 +192,9 @@ interface Resolved {
 
 const resolve = (adapter: StorageAdapter, options: SchemaMigrationOptions): Resolved => {
   const table = checkIdentifier('table', options.table ?? DEFAULT_TABLE);
+  const dot = table.indexOf('.');
+  const tableSchema = dot === -1 ? null : table.slice(0, dot);
+  const tableName = dot === -1 ? table : table.slice(dot + 1);
   const checksumColumn = checkIdentifier('checksumColumn', options.checksumColumn ?? DEFAULT_CHECKSUM_COLUMN);
   const key = options.lockKey ?? DEFAULT_LOCK_KEY;
   if (typeof key === 'number' && !Number.isSafeInteger(key)) throw new Error(`lockKey must be a safe integer or text; got ${key}.`);
@@ -150,6 +202,8 @@ const resolve = (adapter: StorageAdapter, options: SchemaMigrationOptions): Reso
   const keyExpr = typeof key === 'number' ? '?' : 'hashtext(?)';
   return {
     table,
+    tableSchema,
+    tableName,
     checksumColumn,
     lock:
       dialect === 'postgres'
@@ -166,10 +220,52 @@ const resolve = (adapter: StorageAdapter, options: SchemaMigrationOptions): Reso
   };
 };
 
-const ledgerDdl = (r: Resolved): string =>
+const quotePgIdentifier = (identifier: string): string => `"${identifier.replace(/"/g, '""')}"`;
+
+interface LedgerProbe {
+  present: boolean;
+  /** Qualified table reference matching the schema checked (prevents temp-table shadowing). */
+  ref: string;
+}
+
+/** Whether the ledger table exists, asked without creating or altering anything. */
+const probeLedger = async (db: StorageAdapter, r: Resolved): Promise<LedgerProbe> => {
+  if (r.dialect === 'postgres') {
+    if (r.tableSchema) {
+      const row = await db.get<{ present: boolean }>(
+        `SELECT to_regclass(quote_ident(lower(?)) || '.' || quote_ident(lower(?))) IS NOT NULL AS present`,
+        [r.tableSchema, r.tableName]
+      );
+      return { present: Boolean(row?.present), ref: r.table };
+    }
+    const row = await db.get<{ schema: string | null; present: boolean }>(
+      `SELECT current_schema() AS schema, to_regclass(quote_ident(current_schema()) || '.' || quote_ident(lower(?))) IS NOT NULL AS present`,
+      [r.tableName]
+    );
+    const ref = row?.schema ? `${quotePgIdentifier(row.schema)}.${r.tableName}` : r.table;
+    return { present: Boolean(row?.present), ref };
+  }
+  const schema = r.tableSchema ?? 'main';
+  const row = await db.get<{ present: number }>(
+    `SELECT 1 AS present FROM ${schema}.sqlite_master WHERE type = 'table' AND lower(name) = lower(?) LIMIT 1`,
+    [r.tableName]
+  );
+  return { present: Boolean(row), ref: `${schema}.${r.tableName}` };
+};
+
+/** Whether the current PostgreSQL login has CREATE privilege on the ledger's schema. */
+const canCreateInSchema = async (db: StorageAdapter, r: Resolved): Promise<boolean> => {
+  if (r.dialect !== 'postgres') return true;
+  const row = r.tableSchema
+    ? await db.get<{ allowed: boolean | null }>(`SELECT has_schema_privilege(lower(?), 'CREATE') AS allowed`, [r.tableSchema])
+    : await db.get<{ allowed: boolean | null }>(`SELECT has_schema_privilege(current_schema(), 'CREATE') AS allowed`);
+  return row?.allowed !== false;
+};
+
+const ledgerDdl = (r: Resolved, ledgerRef: string): string =>
   r.dialect === 'postgres'
-    ? `CREATE TABLE IF NOT EXISTS ${r.table} (name TEXT PRIMARY KEY, ${r.checksumColumn} TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`
-    : `CREATE TABLE IF NOT EXISTS ${r.table} (name TEXT PRIMARY KEY, ${r.checksumColumn} TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))`;
+    ? `CREATE TABLE IF NOT EXISTS ${ledgerRef} (name TEXT PRIMARY KEY, ${r.checksumColumn} TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`
+    : `CREATE TABLE IF NOT EXISTS ${ledgerRef} (name TEXT PRIMARY KEY, ${r.checksumColumn} TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))`;
 
 /** Runs `work` in a transaction that first takes the PostgreSQL lock. */
 const inLockedTransaction = <T>(adapter: StorageAdapter, r: Resolved, work: (trx: StorageAdapter) => Promise<T>): Promise<T> =>
@@ -178,8 +274,8 @@ const inLockedTransaction = <T>(adapter: StorageAdapter, r: Resolved, work: (trx
     return work(trx);
   });
 
-const ledgerRows = async (db: StorageAdapter, r: Resolved): Promise<Map<string, string>> => {
-  const rows = await db.all<{ name: string; checksum: string }>(`SELECT name, ${r.checksumColumn} AS checksum FROM ${r.table}`);
+const ledgerRows = async (db: StorageAdapter, r: Resolved, ledgerRef: string): Promise<Map<string, string>> => {
+  const rows = await db.all<{ name: string; checksum: string }>(`SELECT name, ${r.checksumColumn} AS checksum FROM ${ledgerRef}`);
   return new Map(rows.map((row) => [row.name, row.checksum]));
 };
 
@@ -202,17 +298,32 @@ const compare = (
 const withChecksums = (migrations: SchemaMigration[]): Promise<Array<SchemaMigration & { checksum: string }>> =>
   Promise.all(migrations.map(async (migration) => ({ ...migration, checksum: await sha256Hex(migration.sql) })));
 
-/** Creates the ledger if it is missing, under the lock. */
-const ensureLedger = (adapter: StorageAdapter, r: Resolved): Promise<void> =>
+/** Creates the ledger if it is missing, under the lock, and returns its qualified reference. */
+const ensureLedger = (adapter: StorageAdapter, r: Resolved): Promise<string> =>
   inLockedTransaction(adapter, r, async (trx) => {
-    await trx.exec(ledgerDdl(r));
+    const probe = await probeLedger(trx, r);
+    if (probe.present) return probe.ref;
+    try {
+      await trx.exec(ledgerDdl(r, probe.ref));
+    } catch (error) {
+      if (isInsufficientPrivilege(error)) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new SchemaMigrationPermissionError(
+          `Cannot create migration ledger ${r.table}: this database login lacks the required privilege (${message}).`,
+          error
+        );
+      }
+      throw error;
+    }
+    return probe.ref;
   });
 
 /**
- * Compares the list with the ledger and applies nothing: `applied` lists the
+ * Compares the list with the ledger and changes nothing: `applied` lists the
  * files the ledger holds unchanged, `pending` the files it lacks, `changed`
  * the files whose text differs from what was applied, `unknown` the ledger
- * rows the list lacks. Creates the ledger when it is missing.
+ * rows the list lacks. Read-only: when the ledger is missing, every file is
+ * reported as pending and no table is created.
  */
 export async function schemaMigrationStatus(
   adapter: StorageAdapter,
@@ -220,20 +331,26 @@ export async function schemaMigrationStatus(
   options: SchemaMigrationOptions = {}
 ): Promise<SchemaMigrationReport> {
   const r = resolve(adapter, options);
-  await ensureLedger(adapter, r);
-  return { ...compare(await withChecksums(migrations), await ledgerRows(adapter, r)), skipped: [] };
+  const list = await withChecksums(migrations);
+  const probe = await probeLedger(adapter, r);
+  const ledger = probe.present ? await ledgerRows(adapter, r, probe.ref) : new Map<string, string>();
+  return { ...compare(list, ledger), skipped: [] };
 }
 
 /**
  * Applies every migration the ledger lacks, in list order, and reports what
- * it did: `applied` (this run) and `skipped` (already applied). Refuses to
+ * it did: `applied` (this run) and `skipped` (already applied). When the
+ * ledger already exists, no `CREATE TABLE` is sent for it, so a login without
+ * schema `CREATE` privilege succeeds whenever nothing is pending. Refuses to
  * start when an applied file's text changed, or (unless `unknown: 'ignore'`)
  * when the ledger holds a file the list lacks. A file runs in its own
  * transaction and holds no BEGIN or COMMIT; a file whose first line is the
  * outside-transaction marker runs outside one (on PostgreSQL that needs
  * `withConnection`, which PostgresAdapter has). Stops at the first error,
- * after rolling that file back, with an error that names it and carries the
- * database's error as `cause`.
+ * rolling back a transactional file, with an error that names it and carries
+ * the database's error as `cause` (throwing {@link SchemaMigrationPermissionError}
+ * with code {@link SCHEMA_MIGRATION_INSUFFICIENT_PRIVILEGE} when the login
+ * lacks privilege to create the ledger or apply a pending migration).
  */
 export async function runSchemaMigrations(
   adapter: StorageAdapter,
@@ -242,9 +359,25 @@ export async function runSchemaMigrations(
 ): Promise<SchemaMigrationReport> {
   const r = resolve(adapter, options);
   const list = await withChecksums(migrations);
-  await ensureLedger(adapter, r);
+  let ledgerRef: string;
+  let ledger: Map<string, string>;
+  try {
+    const probe = await probeLedger(adapter, r);
+    ledgerRef = probe.present ? probe.ref : await ensureLedger(adapter, r);
+    ledger = await ledgerRows(adapter, r, ledgerRef);
+  } catch (error) {
+    if (error instanceof SchemaMigrationPermissionError) throw error;
+    if (isInsufficientPrivilege(error)) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new SchemaMigrationPermissionError(
+        `Cannot access migration ledger ${r.table}: this database login lacks the required privilege (${message}).`,
+        error
+      );
+    }
+    throw error;
+  }
 
-  const before = compare(list, await ledgerRows(adapter, r));
+  const before = compare(list, ledger);
   if (before.changed.length) {
     throw new Error(`Applied migrations differ from the files given: ${before.changed.join(', ')}. An applied migration never changes.`);
   }
@@ -257,9 +390,18 @@ export async function runSchemaMigrations(
     if (!before.pending.includes(migration.name)) continue;
     let applied: boolean;
     try {
-      applied = outsideTransaction(migration, r) ? await applyOutside(adapter, r, migration) : await applyInside(adapter, r, migration);
+      applied = outsideTransaction(migration, r)
+        ? await applyOutside(adapter, r, ledgerRef, migration)
+        : await applyInside(adapter, r, ledgerRef, migration);
     } catch (error) {
+      if (error instanceof SchemaMigrationPermissionError) throw error;
       const message = error instanceof Error ? error.message : String(error);
+      if (isInsufficientPrivilege(error)) {
+        throw new SchemaMigrationPermissionError(
+          `Migration ${migration.name} failed because this database login lacks the privilege to apply it: ${message}`,
+          error
+        );
+      }
       const failure = new Error(`Migration ${migration.name} failed: ${message}`);
       (failure as Error & { cause?: unknown }).cause = error;
       throw failure;
@@ -274,8 +416,8 @@ const outsideTransaction = (migration: SchemaMigration, r: Resolved): boolean =>
   migration.sql.split('\n', 1)[0]?.trim() === r.marker;
 
 /** The checksum the ledger holds for `name` now, read through `db`. */
-const recorded = async (db: StorageAdapter, r: Resolved, name: string): Promise<string | undefined> =>
-  (await db.get<{ checksum: string }>(`SELECT ${r.checksumColumn} AS checksum FROM ${r.table} WHERE name = ?`, [name]))?.checksum;
+const recorded = async (db: StorageAdapter, r: Resolved, ledgerRef: string, name: string): Promise<string | undefined> =>
+  (await db.get<{ checksum: string }>(`SELECT ${r.checksumColumn} AS checksum FROM ${ledgerRef} WHERE name = ?`, [name]))?.checksum;
 
 /** Throws when another runner applied a different text under this name. True when the file is applied. */
 const appliedAlready = (migration: SchemaMigration & { checksum: string }, checksum: string | undefined): boolean => {
@@ -286,15 +428,25 @@ const appliedAlready = (migration: SchemaMigration & { checksum: string }, check
   return true;
 };
 
-const record = (db: StorageAdapter, r: Resolved, migration: SchemaMigration & { checksum: string }): Promise<unknown> =>
-  db.run(`INSERT INTO ${r.table} (name, ${r.checksumColumn}) VALUES (?, ?)`, [migration.name, migration.checksum]);
+const record = (db: StorageAdapter, r: Resolved, ledgerRef: string, migration: SchemaMigration & { checksum: string }): Promise<unknown> =>
+  db.run(`INSERT INTO ${ledgerRef} (name, ${r.checksumColumn}) VALUES (?, ?)`, [migration.name, migration.checksum]);
 
 /** Applies one file in its own locked transaction, checking the ledger again under the lock. */
-const applyInside = (adapter: StorageAdapter, r: Resolved, migration: SchemaMigration & { checksum: string }): Promise<boolean> =>
+const applyInside = (
+  adapter: StorageAdapter,
+  r: Resolved,
+  ledgerRef: string,
+  migration: SchemaMigration & { checksum: string }
+): Promise<boolean> =>
   inLockedTransaction(adapter, r, async (trx) => {
-    if (appliedAlready(migration, await recorded(trx, r, migration.name))) return false;
+    if (appliedAlready(migration, await recorded(trx, r, ledgerRef, migration.name))) return false;
+    if (!(await canCreateInSchema(trx, r))) {
+      throw new SchemaMigrationPermissionError(
+        `Migration ${migration.name} failed because this database login lacks CREATE privilege in the target schema.`
+      );
+    }
     await trx.exec(migration.sql);
-    await record(trx, r, migration);
+    await record(trx, r, ledgerRef, migration);
     return true;
   });
 
@@ -303,11 +455,21 @@ type HoldsConnection = StorageAdapter & {
 };
 
 /** Applies one marked file outside a transaction: on PostgreSQL under the session-level lock on one held connection. */
-const applyOutside = async (adapter: StorageAdapter, r: Resolved, migration: SchemaMigration & { checksum: string }): Promise<boolean> => {
+const applyOutside = async (
+  adapter: StorageAdapter,
+  r: Resolved,
+  ledgerRef: string,
+  migration: SchemaMigration & { checksum: string }
+): Promise<boolean> => {
   const work = async (db: StorageAdapter): Promise<boolean> => {
-    if (appliedAlready(migration, await recorded(db, r, migration.name))) return false;
+    if (appliedAlready(migration, await recorded(db, r, ledgerRef, migration.name))) return false;
+    if (!(await canCreateInSchema(db, r))) {
+      throw new SchemaMigrationPermissionError(
+        `Migration ${migration.name} failed because this database login lacks CREATE privilege in the target schema.`
+      );
+    }
     await db.exec(migration.sql);
-    await record(db, r, migration);
+    await record(db, r, ledgerRef, migration);
     return true;
   };
   if (!r.lock) return work(adapter);
