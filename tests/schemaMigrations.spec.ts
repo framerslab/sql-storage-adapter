@@ -44,7 +44,7 @@ const recordStatements = <A extends StorageAdapter>(adapter: A) => {
   return {
     adapter: hooked,
     statements,
-    createStatements: () => statements.filter((sql) => /\bCREATE\b/i.test(sql)),
+    createStatements: () => statements.filter((sql) => /\bCREATE\b/i.test(sql.replace(/'(?:''|[^'])*'/g, ''))),
     clear: () => {
       statements.length = 0;
     },
